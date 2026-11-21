@@ -1,0 +1,6 @@
+/.venv/
+/.tools/
+/work/
+/exports/
+__pycache__/
+*.py[cod]

@@ -1,0 +1,422 @@
+from array import array
+import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
+import shutil
+import tempfile
+from threading import Event
+import unittest
+from unittest.mock import Mock, patch
+import wave
+
+from streamclip import pipeline
+from streamclip.media import command, detect_encoder, extract_audio, probe, validate_bounds, write_ass
+from streamclip.rank import Ollama, analysis_windows, distinct_clips, parse_response, to_candidate
+from streamclip.settings import AnalysisOptions, AppError, Stopped, VISION_MODEL, load_settings
+from streamclip.storage import Job, check_source, file_lock, read_json, source_signature, write_json
+from streamclip.transcribe import UNITS_VERSION, combine_words, owned_words, speech_units, transcribe
+from streamclip.vision import FrameBatch, Observation, bridge_pairs, motion_reviews, visual_candidate, windows
+
+
+def options(**changes):
+    return replace(AnalysisOptions('large-v3', 'cpu', 0, 4, 35, 60, 10), **changes)
+
+
+def simple_units():
+    return [{'id': i, 'start': i * 5 + 0.4, 'end': i * 5 + 4.4, 'text': f'Реплика {i}.'}
+            for i in range(21)]
+
+
+def row(first, last, score=85):
+    return {'start_id': first, 'end_id': last, 'score': score, 'title': 'Поворот', 'reason': 'Коза на крыше.'}
+
+
+class SelectionTests(unittest.TestCase):
+    def test_relative_bounds_allow_context_within_the_recording(self):
+        self.assertEqual((57.25, 92.75), validate_bounds(-3, 32.5, 110, origin=60.25))
+        self.assertEqual((61.03, 110.0306), validate_bounds(1, 50.001, 110.0306, origin=60.03))
+        for start, end in [(-61, 15), (0, 51), (8, 8.49), (None, 15)]:
+            with self.subTest(start=start, end=end), self.assertRaises(AppError):
+                validate_bounds(start, end, 110, origin=60.25)
+
+    def test_bridge_checks_matching_attempts_after_a_longer_pause(self):
+        left = Observation(4, 7, {'title': 'Падение у того же препятствия', 'score': 90})
+        right = Observation(24, 27, {'title': 'Повторное падение у того же препятствия', 'score': 90})
+        unrelated = Observation(24, 27, {'title': 'Резкий обгон на трассе', 'score': 90})
+        self.assertEqual([(0, left, right)], list(bridge_pairs([[left], [right]], 180)))
+        self.assertEqual([], list(bridge_pairs([[left], [unrelated]], 180)))
+
+    def test_motion_review_prefers_context_near_detected_burst(self):
+        hints = [(0.5, 23.741), (32, 17.767), (61.5, 28.333)]
+        self.assertEqual([(0, 28.5, 35.5)], list(motion_reviews(hints, 62)))
+
+    def test_short_visual_highlight_survives_long_speech_clip(self):
+        speech = {'start': 0, 'end': 60, 'score': 95}
+        visual = {'start': 15, 'end': 30, 'score': 90, 'origin': 'video'}
+        self.assertEqual([speech, visual], distinct_clips([speech, visual], 5))
+
+    def test_json_validation(self):
+        self.assertEqual([row(0, 1)], parse_response(json.dumps({'clips': [row(0, 1)]})))
+        for content in ('{"clips":[{"title":"A"}]}', '[1]', '{"clips":[],"x":0}',
+                        json.dumps({'clips': [row(True, 1)]}),
+                        json.dumps({'clips': [row(0, 1, 101)]})):
+            with self.subTest(content=content), self.assertRaises(ValueError):
+                parse_response(content)
+
+    def test_windows_and_boundary_padding(self):
+        units = simple_units()
+        windows = list(analysis_windows(units, 35))
+        self.assertEqual(list(range(len(units))), [i for w in windows for i in range(w.first, w.last + 1)])
+        self.assertIn(windows[1].first, [u['id'] for u in windows[0].units])
+        candidate = to_candidate(row(1, 3), windows[0], units, 110, options())
+        self.assertEqual((5.05, 20.0), (candidate['start'], candidate['end']))
+        self.assertIsNone(to_candidate(row(0, 999), windows[0], units, 110, options()))
+        self.assertIsNone(to_candidate(row(0, 12), windows[0], units, 110, options()))
+
+    def test_allows_long_moments_within_configured_limit(self):
+        units = simple_units()
+        window = next(analysis_windows(units, 180))
+        proposal = row(0, 20)
+        clip = to_candidate(proposal, window, units, 110, options(maximum=180))
+        self.assertGreater(clip['end'] - clip['start'], 100)
+        self.assertIsNone(to_candidate(proposal, window, units, 110, options(maximum=60)))
+
+    def test_visual_windows_and_clip_boundaries(self):
+        self.assertEqual([(0, 28), (20, 48), (40, 53.5)], list(windows(53.5)))
+        settings = options(minimum=15, maximum=20)
+        clip = visual_candidate(row(1, 7), 40, 10, 53.5, settings)
+        self.assertEqual((37.4, 52.4, 'video'), (clip['start'], clip['end'], clip['origin']))
+        self.assertIsNone(visual_candidate(row(1, 10), 40, 10, 53.5, settings))
+        self.assertIsNone(visual_candidate(row(1, 7, 59), 40, 10, 53.5, settings))
+
+    def test_deduplicates_by_intersection_and_keeps_best(self):
+        rows = [{'start': 0, 'end': 20, 'score': 87}, {'start': 2, 'end': 16, 'score': 90},
+                {'start': 20, 'end': 40, 'score': 80}]
+        self.assertEqual([rows[1], rows[2]], distinct_clips(rows, 5))
+
+    def test_ollama_only_connects_to_ipv4_loopback_and_retries_invalid_schema(self):
+        with patch('streamclip.rank.http.client.HTTPConnection') as connection, self.assertLogs('streamclip.rank'):
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.side_effect = [
+                b'{"message":{"content":"bad"}}',
+                json.dumps({'message': {'content': json.dumps({'clips': [row(0, 1)]})}}).encode(),
+            ]
+            ollama = Ollama(11434, 11)
+            window = next(analysis_windows(simple_units(), 35))
+            self.assertEqual([row(0, 1)], ollama.select(window, options()))
+            connection.assert_called_with('127.0.0.1', 11434, timeout=11)
+            payload = json.loads(connection.return_value.request.call_args.kwargs['body'])
+            self.assertEqual('qwen3:4b', payload['model'])
+            self.assertFalse(payload['think'])
+            self.assertIn('format', payload)
+
+    def test_words_cross_audio_chunk_boundary(self):
+        result = {'segments': [{'words': [{'word': 'Коза', 'start': 29.6, 'end': 30.2},
+                                         {'word': 'пришла.', 'start': 30.3, 'end': 30.8}]}]}
+        left = owned_words(result, 0, 0, 30, 60, 0)
+        right = owned_words(result, 0, 30, 60, 60, 1)
+        self.assertEqual(['Коза'], [x['text'] for x in left])
+        self.assertEqual(['пришла.'], [x['text'] for x in right])
+        self.assertEqual('Коза пришла.', speech_units(combine_words([left, right]))[0]['text'])
+
+    def test_splits_uninterrupted_speech_at_whole_words(self):
+        words = [{'start': i / 2, 'end': (i + 1) / 2, 'text': f'слово{i}'} for i in range(160)]
+        words[19]['text'] += ','
+        units = speech_units(words)
+        self.assertEqual(10, units[0]['end'])
+        self.assertTrue(all(unit['end'] - unit['start'] <= 15 for unit in units))
+        self.assertEqual(' '.join(w['text'] for w in words), ' '.join(u['text'] for u in units))
+
+
+class ResumeTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.settings = replace(load_settings(), root=Path(directory.name))
+        recording = self.settings.root / 'видео.mp4'
+        recording.write_bytes(b'original')
+        self.job = Job(self.settings.work / 'jobs' / ('1' * 24), {
+            'source': source_signature(recording), 'duration': 110.0,
+            'transcript_id': 'test', 'chunk_seconds': 60, 'options': options().__dict__,
+        })
+        self.report = Mock()
+
+    def test_relative_edits_reopen_with_same_origin_and_export_absolute_bounds(self):
+        original = pipeline.review(self.job, None, 58.3, 98.3, 'Клип', 'pending')
+        self.assertEqual([58.3, 98.3], pipeline.original_bounds(original))
+        pipeline.review(self.job, original['id'], 5, 25, 'Клип', 'approved', relative=True)
+        saved, = self.job.candidates()
+        self.assertEqual((63.3, 83.3), (saved['start'], saved['end']))
+        self.assertEqual([58.3, 98.3], pipeline.original_bounds(saved))
+        self.job.meta['video_index'] = 0
+        with patch('streamclip.pipeline.render_clip') as render:
+            pipeline.preview(self.settings, self.job, 5, 25, 'wide', 'fit', False, 'cpu', Event(),
+                             candidate_id=saved['id'])
+            pipeline.export(self.settings, self.job, 'wide', 'fit', False, 'cpu', Event(), self.report)
+        self.assertEqual([(63.3, 83.3), (63.3, 83.3)], [call.args[3:5] for call in render.call_args_list])
+        self.assertEqual('approved', saved['status'])
+
+    def test_recovers_transcription_after_first_chunk(self):
+        stop = Event()
+        result = {'segments': [{'words': [{'word': 'Речь.', 'start': 6.5, 'end': 7}]}]}
+        with patch('streamclip.transcribe.load_whisper') as engine, \
+                patch('streamclip.transcribe.extract_audio') as extract, patch('streamclip.transcribe.decode') as decode:
+            engine.return_value.__enter__.return_value = (object(), 'cpu')
+            decode.side_effect = lambda *_: (stop.set() or result)
+            with self.assertRaises(Stopped):
+                transcribe(self.job, options(), stop, self.report)
+            self.assertTrue((self.job.transcript_dir / 'chunk-00000.json').is_file())
+            stop.clear()
+            decode.side_effect = None
+            decode.return_value = result
+            transcript = transcribe(self.job, options(), stop, self.report)
+        self.assertEqual(2, extract.call_count)
+        self.assertEqual([6.5, 60.5], [word['start'] for word in transcript['words']])
+        self.assertEqual(transcript, read_json(self.job.transcript_dir / 'transcript.json'))
+
+    def test_recovers_ranking_after_error_and_preserves_manual_review(self):
+        stop = Event()
+        transcript = {'words': [], 'units': simple_units(), 'units_version': UNITS_VERSION}
+        write_json(self.job.transcript_dir / 'transcript.json', transcript)
+        original = pipeline.review(self.job, None, 0, 6, 'Ручной клип', 'approved')
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        ollama.select.side_effect = [[row(0, 2)], AppError('Временный сбой')]
+        with self.assertRaises(AppError), self.assertLogs('streamclip.pipeline'):
+            pipeline.continue_job(self.settings, self.job, stop, self.report, ollama=ollama)
+        self.assertEqual('error', self.job.state()['phase'])
+        ollama.select.reset_mock(side_effect=True)
+        ollama.select.return_value = [row(18, 19)]
+        rows = pipeline.continue_job(self.settings, self.job, stop, self.report, ollama=ollama)
+        self.assertEqual(1, ollama.select.call_count)
+        self.assertEqual('complete', self.job.state()['phase'])
+        self.assertEqual({original['id'], '0-2', '18-19'}, {clip['id'] for clip in rows})
+        pipeline.review(self.job, '0-2', 1, 9, 'Правка', 'rejected')
+        rows = pipeline.continue_job(self.settings, self.job, stop, self.report, ollama=ollama)
+        self.assertEqual('rejected', next(clip['status'] for clip in rows if clip['id'] == '0-2'))
+
+    def test_updates_legacy_units_without_loading_whisper(self):
+        words = [{'start': i, 'end': i + 1, 'text': 'слово'} for i in range(70)]
+        path = self.job.transcript_dir / 'transcript.json'
+        write_json(path, {'words': words, 'units': [{'id': 0, 'start': 0, 'end': 70}]})
+        with patch('streamclip.transcribe.load_whisper') as engine:
+            transcript = transcribe(self.job, options(), Event(), self.report)
+        engine.assert_not_called()
+        self.assertEqual(words, transcript['words'])
+        self.assertEqual(5, len(transcript['units']))
+        self.assertEqual(UNITS_VERSION, read_json(path)['units_version'])
+
+    def test_resumes_visual_pass_from_saved_block_with_no_audio(self):
+        self.job.meta.update(duration=45.0, audio=[], options=options(visual_analysis=True).__dict__)
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        ollama.clip_response.side_effect = [[row(4, 8)], AppError('Временный сбой')]
+        with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'] * 3, 12)) as extract, \
+                patch('streamclip.transcribe.load_whisper') as whisper, self.assertLogs('streamclip.pipeline'):
+            with self.assertRaises(AppError):
+                pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+            ollama.clip_response.reset_mock(side_effect=True)
+            ollama.clip_response.return_value = [row(6, 9)]
+            rows = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual(3, extract.call_count)
+        self.assertEqual(1, ollama.clip_response.call_count)
+        ollama.model_digest.assert_called_with(VISION_MODEL)
+        whisper.assert_not_called()
+        self.assertEqual({'v-0-4-8', 'v-20-6-9'}, {clip['id'] for clip in rows})
+
+    def test_combines_speech_and_vision_without_duplicate_clips(self):
+        self.job.meta['options'] = options(visual_analysis=True).__dict__
+        write_json(self.job.transcript_dir / 'transcript.json',
+                   {'words': [], 'units': simple_units(), 'units_version': UNITS_VERSION})
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        ollama.select.side_effect = [[row(0, 2)], [row(18, 19)]]
+        ollama.clip_response.side_effect = [[row(1, 11, 92)]] + [[]] * 5
+        with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'] * 7, 28)):
+            rows = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual(['v-0-1-11', '18-19'], [clip['id'] for clip in rows])
+
+    def test_visual_motion_pass_can_recover_event_missed_by_coarse_pass(self):
+        self.job.meta.update(duration=20.0, audio=[], options=options(visual_analysis=True).__dict__)
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        ollama.clip_response.side_effect = [[], [row(8, 13)]]
+        samples = [FrameBatch(['sheet'] * 5, 20, (11.0, 18.0)), FrameBatch(['sheet'] * 7, 28)]
+        with patch('streamclip.vision.extract_frames', side_effect=samples) as extract:
+            clip, = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual('vm-7.5-8-13', clip['id'])
+        self.assertEqual(0.25, extract.call_args.kwargs['interval'])
+        self.assertLessEqual(clip['start'], 9.5)
+        self.assertGreaterEqual(clip['end'], 10.75)
+
+    def test_bridge_requires_visual_confirmation_covering_both_events(self):
+        self.job.meta.update(duration=45.0, audio=[], options=options(visual_analysis=True).__dict__)
+        for index, bridge_result in enumerate(([row(1, 22)], [row(9, 22)], [])):
+            with self.subTest(bridge_result=bridge_result):
+                job = Job(self.job.directory.with_name(str(index + 2) * 24), self.job.meta)
+                ollama = Mock()
+                ollama.model_digest.return_value = 'f' * 64
+                ollama.clip_response.side_effect = [[row(15, 24)], [row(4, 14)], bridge_result]
+                with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'] * 7, 28)):
+                    rows = pipeline.continue_job(self.settings, job, Event(), self.report, ollama=ollama)
+                expected = ['vb-13-1-22'] if index == 0 else ['v-0-15-24', 'v-20-4-14']
+                self.assertEqual(expected, [clip['id'] for clip in rows])
+
+    def test_bridge_preserves_original_attempts_with_coarser_sampling(self):
+        self.job.meta.update(duration=45.5, audio=[], options=options(maximum=180, visual_analysis=True).__dict__)
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        attempt = {**row(4, 7), 'title': 'Повторное падение у того же препятствия'}
+        ollama.clip_response.side_effect = [[attempt], [attempt], [row(4, 14)]]
+        with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'] * 7, 28)) as extract:
+            clip, = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual(2, extract.call_args.kwargs['interval'])
+        self.assertEqual('vb-0-4-14', clip['id'])
+        self.assertLessEqual(clip['start'], 4)
+        self.assertGreaterEqual(clip['end'], 27)
+
+    def test_lock_and_source_change(self):
+        path = self.job.directory / '.lock'
+        with file_lock(path), self.assertRaises(AppError), file_lock(path):
+            pass
+        self.job.source.write_bytes(b'changed original')
+        with self.assertRaises(AppError):
+            check_source(self.job.meta['source'])
+
+    def test_ass_is_utf8_and_literal_braces_cannot_inject_styles(self):
+        ass = self.settings.root / 'пример.ass'
+        write_ass(ass, [{'start': 10.1, 'end': 11.23, 'text': r'Привет {\pos(1,1)}'}],
+                  10, 12, 1080, 1920, 'Arial')
+        data = ass.read_text(encoding='utf-8-sig')
+        self.assertIn('00:00:00.10,00:00:01.23', data)
+        self.assertIn('Привет ｛＼pos(1,1)｝', data)
+
+    def test_word_subtitles_use_separate_nonoverlapping_intervals_and_style(self):
+        ass = self.settings.root / 'words.ass'
+        words = [{'start': 0.1, 'end': 0.8, 'text': 'Привет'},
+                 {'start': 0.5, 'end': 1.3, 'text': 'мой друг'}]
+        write_ass(ass, words, 0, 2, 720, 1280, 'Arial', style='yellow', mode='words')
+        lines = ass.read_text(encoding='utf-8-sig').splitlines()
+        self.assertTrue(any(line.startswith('Style:') and '&H0000DEFF' in line for line in lines))
+        dialogues = [line.split(',') for line in lines if line.startswith('Dialogue:')]
+        self.assertEqual(['Привет', 'мой', 'друг'], [line[-1] for line in dialogues])
+        self.assertEqual(dialogues[0][2], dialogues[1][1])
+        self.assertEqual(dialogues[1][2], dialogues[2][1])
+
+
+@unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'требуются FFmpeg и FFprobe')
+class MediaIntegrationTests(unittest.TestCase):
+    def test_adds_subtitles_to_a_standalone_mov_and_reuses_transcription(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            source = root / 'монтаж.mov'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x180:rate=25',
+                    '-f', 'lavfi', '-i', 'sine=frequency=480:sample_rate=48000', '-t', '2',
+                    '-c:v', 'libx264', '-c:a', 'aac', source)
+            original = hashlib.sha256(source.read_bytes()).digest()
+            transcription = {'words': [{'start': .1, 'end': 1.6, 'text': 'Привет'}], 'units': [],
+                             'units_version': UNITS_VERSION}
+            stop, report = Event(), Mock()
+            with patch('streamclip.pipeline.transcribe', return_value=transcription) as transcribe_video:
+                yellow = pipeline.subtitle_video(settings, source, options(), 'yellow', 'words', stop, report)
+                repeated = pipeline.subtitle_video(settings, source, options(), 'yellow', 'words', stop, report)
+                self.assertEqual(yellow, repeated)
+                transcribe_video.assert_called_once()
+                job = transcribe_video.call_args.args[0]
+            write_json(job.transcript_dir / 'transcript.json', transcription)
+            with patch('streamclip.transcribe.load_whisper') as whisper:
+                white = pipeline.subtitle_video(settings, source, options(), 'box', 'phrases', stop, report)
+                whisper.assert_not_called()
+            self.assertNotEqual(yellow, white)
+            self.assertEqual((320, 180), probe(yellow).dimensions)
+            self.assertEqual('25/1', command('ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
+                                            'stream=avg_frame_rate', '-of', 'csv=p=0', yellow).strip())
+            self.assertEqual(original, hashlib.sha256(source.read_bytes()).digest())
+            self.assertFalse((settings.work / 'jobs').exists())
+
+    def test_silent_video_uses_frames_and_exports_without_audio(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root)
+            recording = root / 'без звука.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24',
+                    '-t', '8', '-c:v', 'libx264', recording)
+            job = pipeline.prepare_job(settings, recording, options(visual_analysis=True))
+            ollama = Mock()
+            ollama.model_digest.return_value = 'f' * 64
+            ollama.clip_response.return_value = [row(1, 5)]
+            clip, = pipeline.continue_job(settings, job, Event(), Mock(), ollama=ollama)
+            self.assertEqual('video', clip['origin'])
+            self.assertEqual(2, len(ollama.clip_response.call_args.args[2]['images']))
+            self.assertFalse(list(job.directory.glob('frames-*')))
+            pipeline.review(job, clip['id'], clip['start'], clip['end'], clip['title'], 'approved')
+            result, = pipeline.export(settings, job, 'shorts', 'fit', True, 'cpu', Event(), Mock())
+            self.assertEqual((), probe(result).audio)
+            command('ffmpeg', '-v', 'error', '-xerror', '-i', result, '-f', 'null', '-')
+
+    def test_seek_near_end_of_two_hour_recording(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            recording = root / 'two-hours.mkv'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=size=32x32:rate=1',
+                    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=8000:duration=3',
+                    '-af', 'adelay=7240000:all=1', '-t', '7250', '-c:v', 'mpeg4', '-c:a', 'aac',
+                    '-b:a', '16k', recording)
+            self.assertGreater(probe(recording).duration, 7200)
+            chunk = root / 'tail.wav'
+            extract_audio(recording, chunk, 7240.5, 7242.5, 0)
+            with wave.open(str(chunk), 'rb') as audio:
+                self.assertEqual(32000, audio.getnframes())
+                samples = array('h', audio.readframes(audio.getnframes()))
+                self.assertGreater(max(samples), 1000)
+
+    def test_mp4_mkv_shorts_wide_and_compilation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root)
+            mp4 = root / 'оригинал.mp4'
+            mkv = root / 'стрим.mkv'
+            stop = Event()
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x240:rate=24',
+                    '-f', 'lavfi', '-i', 'sine=frequency=480:sample_rate=48000', '-t', '5',
+                    '-c:v', 'libx264', '-c:a', 'aac', mp4)
+            command('ffmpeg', '-v', 'error', '-i', mp4, '-map', '0', '-c', 'copy', mkv)
+            self.assertGreater(probe(mp4).duration, 4.9)
+            self.assertGreater(probe(mkv).duration, 4.9)
+            original = hashlib.sha256(mkv.read_bytes()).digest()
+            job = pipeline.prepare_job(settings, mkv, options())
+            extract_audio(mkv, root / 'chunk.wav', 0.5, 2.5, 0, stop)
+            self.assertLess(abs(float(command('ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                                               '-of', 'csv=p=0', root / 'chunk.wav').strip()) - 2), .02)
+            write_json(job.transcript_dir / 'transcript.json', {'units': [], 'words': [
+                {'start': .6, 'end': 1.3, 'text': 'Привет!'},
+                {'start': 3.0, 'end': 3.4, 'text': 'Пока!'},
+            ]})
+            item = pipeline.review(job, None, .5, 2.0, 'Тест Shorts', 'approved')
+            pipeline.review(job, None, 2.5, 4.0, 'Второй клип', 'approved')
+            pipeline.review(job, None, 0, 1, 'Отклонённый', 'rejected')
+            with self.assertRaises(AppError):
+                pipeline.review(job, item['id'], 3, 1, 'Неверный', 'approved')
+            encoder = 'auto' if detect_encoder() == 'h264_nvenc' else 'cpu'
+            report = Mock()
+            with patch('streamclip.pipeline.LOG.info') as log:
+                vertical = pipeline.export(settings, job, 'shorts', 'fit', True, encoder, stop, report)
+                self.assertEqual(encoder == 'auto', any(x.args[-1] == 'h264_nvenc' for x in log.call_args_list))
+            horizontal = pipeline.export(settings, job, 'wide', 'crop', True, 'cpu', stop, report)
+            compilation, = pipeline.export(settings, job, 'compilation', 'crop', True, 'cpu', stop, report)
+            self.assertEqual((2, 2), (len(vertical), len(horizontal)))
+            for path, dimensions in [(vertical[0], '1080x1920'), (horizontal[0], '1920x1080'),
+                                     (compilation, '1920x1080')]:
+                size = command('ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                               '-show_entries', 'stream=width,height', '-of', 'csv=p=0:s=x', path).strip()
+                self.assertEqual(dimensions, size)
+                command('ffmpeg', '-v', 'error', '-xerror', '-i', path, '-f', 'null', '-')
+            self.assertAlmostEqual(3, probe(compilation).duration, delta=.15)
+            self.assertEqual(original, hashlib.sha256(mkv.read_bytes()).digest())
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,15 @@
+whisper_model = "large-v3"
+device = "auto"              # auto, cuda, cpu
+audio_track = 0              # номер аудиодорожки с нуля
+chunk_seconds = 240
+minimum = 15                 # секунды
+maximum = 180                # секунды
+score = 65                   # из 100
+limit = 30
+visual_analysis = false      # искать моменты также по кадрам с локальной Qwen3-VL
+encoder = "auto"             # auto (NVENC с резервом на CPU), cpu
+layout = "fit"               # fit (целиком с полями), crop (центр кадра)
+port = 7860
+ollama_port = 11434
+ollama_timeout = 300          # секунд на один запрос
+font = "Arial"

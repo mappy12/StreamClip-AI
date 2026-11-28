@@ -141,8 +141,15 @@ CSS = """
     max-width: 1300px !important;
     margin-inline: auto !important;
 }
-#hero { padding: 10px 0 2px; }
-#hero h1 { font-size: clamp(1.75rem, 4vw, 2.5rem); letter-spacing: -.045em; line-height: 1.1; }
+#hero { padding: 10px 0 2px; overflow: visible !important; }
+#hero h1 {
+    margin: 0;
+    color: var(--body-text-color);
+    font-size: clamp(1.75rem, 4vw, 2.5rem);
+    font-weight: var(--prose-header-text-weight, 600);
+    letter-spacing: -.045em;
+    line-height: 1.1;
+}
 #viewer { min-height: 250px; }
 footer { display: none !important; }
 """
@@ -787,7 +794,7 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
 
     title = 'Ышортс' if series_mode else 'StreamClip AI'
     with gr.Blocks(title=title, analytics_enabled=False) as demo:
-        gr.Markdown(f'# {title}', elem_id='hero')
+        gr.HTML(f'<h1>{title}</h1>', elem_id='hero', apply_default_css=False, js_on_load=None)
         with gr.Row():
             status = gr.Textbox(label='Прогресс и сообщения', placeholder='Готово к работе', interactive=False,
                                 show_label=False, lines=1, max_lines=3, scale=3, min_width=220)

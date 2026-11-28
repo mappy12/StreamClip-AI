@@ -411,20 +411,25 @@ def build_ui(settings, *, active=None, sessions=None):
         outputs = [job_id, saved, status, active_source, table, selected, *candidate_outputs, files,
                    approved_count, approved_list]
         work = {'concurrency_id': 'media-work', 'concurrency_limit': 1, 'api_visibility': 'private'}
+        clip_progress = {**work, 'show_progress_on': status}
+        instant_feedback = {**work, 'show_progress': 'hidden'}
         analyze.click(task, [source, upload, model, device, track, minimum, maximum, score, limit, recording_type,
                              analysis_mode],
-                      outputs, **work)
-        resume_button.click(resume, saved, outputs, **work)
-        open_button.click(open_job, saved, [*outputs, source, upload, recording_type, analysis_mode, track], **work)
+                      outputs, **clip_progress)
+        resume_button.click(resume, saved, outputs, **clip_progress)
+        open_button.click(open_job, saved, [*outputs, source, upload, recording_type, analysis_mode, track],
+                          **instant_feedback)
         recording_type.input(lambda kind, mode: 'detail' if kind == 'film' and mode == 'speech' else mode,
                              [recording_type, analysis_mode], analysis_mode, queue=False, api_visibility='private')
         upload.upload(lambda: '', outputs=source, queue=False, api_visibility='private')
-        stop_button.click(active.cancel, outputs=status, queue=False, api_visibility='private')
+        stop_button.click(active.cancel, outputs=status, queue=False, api_visibility='private', show_progress='hidden')
         create_subtitles.click(add_subtitles, [subtitle_source, subtitle_upload, subtitle_model, subtitle_track,
-                                               subtitle_mode, *video_appearance], [subtitle_output, subtitle_status], **work)
-        stop_subtitles.click(active.cancel, outputs=subtitle_status, queue=False, api_visibility='private')
-        selected.input(select_candidate, [job_id, selected], candidate_outputs, **work)
-        save_button.click(save, [job_id, selected, title, start, end, decision, focus], outputs, **work)
+                                               subtitle_mode, *video_appearance], [subtitle_output, subtitle_status],
+                               show_progress_on=subtitle_status, **work)
+        stop_subtitles.click(active.cancel, outputs=subtitle_status, queue=False, api_visibility='private',
+                             show_progress='hidden')
+        selected.input(select_candidate, [job_id, selected], candidate_outputs, **instant_feedback)
+        save_button.click(save, [job_id, selected, title, start, end, decision, focus], outputs, **instant_feedback)
 
         layout.input(lambda value: ('shorts' if value in pipeline.VERTICAL_LAYOUTS else gr.skip(),
                                     gr.update(visible=value == 'focus')),
@@ -434,18 +439,18 @@ def build_ui(settings, *, active=None, sessions=None):
             def save_and_advance(job_id, selected, title, start, end, focus):
                 return save(job_id, selected, title, start, end, status_value, focus, advance=True)
 
-            button.click(save_and_advance, [job_id, selected, title, start, end, focus], outputs, **work)
+            button.click(save_and_advance, [job_id, selected, title, start, end, focus], outputs, **instant_feedback)
 
         bind_review(approve_next, 'approved')
         bind_review(reject_next, 'rejected')
         preview_button.click(make_preview, [job_id, selected, start, end, format_name, layout, subtitles, encoder, focus,
                                             *clip_appearance],
-                             [video, status], **work)
+                             [video, status], **clip_progress)
 
         def bind_export(button, mode):
             def handler(active_job, layout, subtitles, encoder, style, font, size, progress=gr.Progress()):
                 return make_export(active_job, mode, layout, subtitles, encoder, style, font, size, progress)
-            button.click(handler, [job_id, layout, subtitles, encoder, *clip_appearance], [files, status], **work)
+            button.click(handler, [job_id, layout, subtitles, encoder, *clip_appearance], [files, status], **clip_progress)
 
         for button, mode in ((shorts, 'shorts'), (wide, 'wide'), (compilation, 'compilation')):
             bind_export(button, mode)

@@ -115,7 +115,8 @@ def locate_webcam(settings, job, start, end, stop):
         images = [base64.b64encode(path.read_bytes()).decode('ascii') for path in paths]
         try:
             response = ollama.request('/api/chat', {
-                'model': VISION_MODEL, 'stream': False, 'keep_alive': '2m', 'format': SCHEMA,
+                'model': VISION_MODEL, 'stream': False, 'format': SCHEMA,
+                'keep_alive': 0 if job.meta.get('options', {}).get('low_vram', settings.low_vram) else '2m',
                 'options': {'temperature': 0, 'num_ctx': 12288, 'num_predict': 210},
                 'messages': [{'role': 'user', 'content': PROMPT, 'images': images}],
             })

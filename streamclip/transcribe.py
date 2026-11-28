@@ -64,7 +64,8 @@ def load_whisper(name, device):
         cuda_test(torch)
     _, path, expected = weights_info(whisper, name)
     if not path.is_file():
-        raise AppError(f'Нет модели Whisper {name}. Выполните: python -m streamclip weights {name}')
+        raise AppError(f'Нет модели Whisper {name}. Откройте «Setup Ollama and models.cmd» или выполните '
+                       f'в папке проекта .\\.venv\\Scripts\\python.exe -m streamclip weights {name}')
     with path.open('rb') as file:
         actual = hashlib.file_digest(file, 'sha256').hexdigest()
     if actual != expected:
@@ -76,7 +77,9 @@ def load_whisper(name, device):
         model.set_alignment_heads(whisper._ALIGNMENT_HEADS[name])
         yield model, device
     except torch.cuda.OutOfMemoryError as exc:
-        raise AppError('Не хватило видеопамяти. Закройте другие GPU-задачи или выберите Whisper medium.') from exc
+        lighter = 'medium' if name in ('large-v3', 'turbo') else 'small'
+        raise AppError(f'Не хватило видеопамяти для Whisper {name}. Закройте другие GPU-задачи, '
+                       f'выберите модель {lighter} или устройство CPU.') from exc
     finally:
         if 'model' in locals():
             del model
@@ -170,7 +173,7 @@ def transcribe(job, options, stop, notify):
         done = total - len(missing)
         notify('transcription', done, total, f'Транскрипция: сохранено {done} из {total} блоков.')
         if missing:
-            with load_whisper(options.whisper_model, options.device) as (model, device):
+            with load_whisper(options.effective_whisper_model, options.device) as (model, device):
                 for index, part in missing:
                     check_stop(stop)
                     check_source(job.meta['source'])

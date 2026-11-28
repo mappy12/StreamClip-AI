@@ -203,7 +203,7 @@ def build_ui(settings, *, active=None, sessions=None):
         except AppError as exc:
             raise gr.Error(str(exc)) from exc
 
-    def task(source, upload, model, device, track, minimum, maximum, score, limit, recording_type, analysis_mode,
+    def task(source, upload, model, device, track, minimum, maximum, score, limit, recording_type, analysis_mode, low_vram,
              saved_job_id=None, progress=gr.Progress()):
         job = None
         status = []
@@ -216,7 +216,7 @@ def build_ui(settings, *, active=None, sessions=None):
                         raise AppError('Выберите режим анализа.')
                     options = AnalysisOptions(model, device, track, minimum, maximum, score, limit,
                                               visual_analysis=analysis_mode != 'speech', fast_vision=analysis_mode == 'fast',
-                                              recording_type=recording_type)
+                                              recording_type=recording_type, low_vram=low_vram)
                     job = pipeline.prepare_job(settings, source or upload, options)
                 pipeline.continue_job(settings, job, stop, report_to(status, progress))
             return project_view(job, status[-1])
@@ -236,7 +236,7 @@ def build_ui(settings, *, active=None, sessions=None):
     def resume(saved_job_id, progress=gr.Progress()):
         if not saved_job_id:
             raise gr.Error('Выберите сохранённую задачу.')
-        return task(None, None, None, None, None, None, None, None, None, None, None,
+        return task(None, None, None, None, None, None, None, None, None, None, None, None,
                     saved_job_id=saved_job_id, progress=progress)
 
     def open_job(saved_job_id):
@@ -244,7 +244,8 @@ def build_ui(settings, *, active=None, sessions=None):
             job = load_job(settings, saved_job_id)
             options = AnalysisOptions(**job.meta['options'])
             mode = 'fast' if options.fast_vision else 'detail' if options.visual_analysis else 'speech'
-            return (*project_view(job), str(job.source), None, options.recording_type, mode, options.audio_track)
+            return (*project_view(job), str(job.source), None, options.recording_type, mode, options.audio_track,
+                    options.low_vram, options.whisper_model)
         except AppError as exc:
             raise gr.Error(str(exc)) from exc
 
@@ -293,10 +294,11 @@ def build_ui(settings, *, active=None, sessions=None):
         except (AppError, OSError) as exc:
             return None, str(exc)
 
-    def add_subtitles(source, upload, model, track, mode, style, font, size, progress=gr.Progress()):
+    def add_subtitles(source, upload, model, track, low_vram, mode, style, font, size, progress=gr.Progress()):
         status = []
         try:
-            options = replace(AnalysisOptions.from_settings(settings), whisper_model=model, audio_track=track)
+            options = replace(AnalysisOptions.from_settings(settings), whisper_model=model, audio_track=track,
+                              low_vram=low_vram)
             with active.begin() as stop:
                 path = pipeline.subtitle_video(settings, source or upload, options, style, mode, stop,
                                                report_to(status, progress), font=font, size=size)
@@ -320,6 +322,8 @@ def build_ui(settings, *, active=None, sessions=None):
                                     info='Подходит для больших файлов, открывается напрямую.')
                 upload = gr.File(label='Или загрузите файл', file_types=['.mp4', '.mkv'], type='filepath')
                 with gr.Accordion('Настройки анализа', open=False):
+                    low_vram = gr.Checkbox(label='8 ГБ видеопамяти · RTX 3070', value=settings.low_vram,
+                                           info='Заменяет тяжёлый Whisper на medium и уменьшает кадры для анализа.')
                     model = gr.Dropdown(MODELS, label='Модель Whisper', value=settings.whisper_model)
                     device = gr.Dropdown([('Авто', 'auto'), ('NVIDIA CUDA', 'cuda'), ('CPU', 'cpu')],
                                          label='Устройство', value=settings.device)
@@ -398,6 +402,8 @@ def build_ui(settings, *, active=None, sessions=None):
                 subtitle_mode = gr.Radio([('По одному слову', 'words'), ('Короткими фразами', 'phrases')],
                                          label='Показ', value='words')
             with gr.Accordion('Настройки распознавания', open=False):
+                subtitle_low_vram = gr.Checkbox(label='8 ГБ видеопамяти · RTX 3070', value=settings.low_vram,
+                                                info='Заменяет Whisper large-v3 или turbo на medium.')
                 subtitle_model = gr.Dropdown(MODELS, label='Модель Whisper', value=settings.whisper_model)
                 subtitle_track = gr.Number(label='Звуковая дорожка (с нуля)', value=settings.audio_track,
                                            precision=0, minimum=0, maximum=99)
@@ -414,16 +420,16 @@ def build_ui(settings, *, active=None, sessions=None):
         clip_progress = {**work, 'show_progress_on': status}
         instant_feedback = {**work, 'show_progress': 'hidden'}
         analyze.click(task, [source, upload, model, device, track, minimum, maximum, score, limit, recording_type,
-                             analysis_mode],
+                             analysis_mode, low_vram],
                       outputs, **clip_progress)
         resume_button.click(resume, saved, outputs, **clip_progress)
-        open_button.click(open_job, saved, [*outputs, source, upload, recording_type, analysis_mode, track],
+        open_button.click(open_job, saved, [*outputs, source, upload, recording_type, analysis_mode, track, low_vram, model],
                           **instant_feedback)
         recording_type.input(lambda kind, mode: 'detail' if kind == 'film' and mode == 'speech' else mode,
                              [recording_type, analysis_mode], analysis_mode, queue=False, api_visibility='private')
         upload.upload(lambda: '', outputs=source, queue=False, api_visibility='private')
         stop_button.click(active.cancel, outputs=status, queue=False, api_visibility='private', show_progress='hidden')
-        create_subtitles.click(add_subtitles, [subtitle_source, subtitle_upload, subtitle_model, subtitle_track,
+        create_subtitles.click(add_subtitles, [subtitle_source, subtitle_upload, subtitle_model, subtitle_track, subtitle_low_vram,
                                                subtitle_mode, *video_appearance], [subtitle_output, subtitle_status],
                                show_progress_on=subtitle_status, **work)
         stop_subtitles.click(active.cancel, outputs=subtitle_status, queue=False, api_visibility='private',

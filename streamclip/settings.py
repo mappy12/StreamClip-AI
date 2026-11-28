@@ -9,6 +9,7 @@ MODELS = ('large-v3', 'turbo', 'medium', 'small', 'base', 'tiny')
 OLLAMA_MODEL = 'qwen3:4b'
 VISION_MODEL = 'qwen3-vl:4b-instruct'
 RECORDING_TYPES = {'stream': 'Стрим', 'film': 'Фильм'}
+LOW_VRAM_WHISPER_MODEL = 'medium'
 
 
 class AppError(RuntimeError):
@@ -37,6 +38,7 @@ class Settings:
     ollama_timeout: int
     font: str
     visual_analysis: bool = False
+    low_vram: bool = False
 
     @property
     def work(self):
@@ -83,6 +85,7 @@ class AnalysisOptions:
     visual_analysis: bool = False
     fast_vision: bool = False
     recording_type: str = 'stream'
+    low_vram: bool = False
 
     def __post_init__(self):
         if self.whisper_model not in MODELS or self.device not in ('auto', 'cuda', 'cpu'):
@@ -99,6 +102,14 @@ class AnalysisOptions:
             raise AppError('Быстрый режим требует анализа картинки.')
         if self.recording_type not in RECORDING_TYPES:
             raise AppError('Выберите тип записи: стрим или фильм.')
+        if type(self.low_vram) is not bool:
+            raise AppError('Укажите, нужен ли профиль на 8 ГБ видеопамяти.')
+
+    @property
+    def effective_whisper_model(self):
+        if self.low_vram and self.whisper_model in ('large-v3', 'turbo'):
+            return LOW_VRAM_WHISPER_MODEL
+        return self.whisper_model
 
     @property
     def speech_language(self):
@@ -107,4 +118,5 @@ class AnalysisOptions:
     @classmethod
     def from_settings(cls, settings):
         return cls(settings.whisper_model, settings.device, settings.audio_track, settings.minimum,
-                   settings.maximum, settings.score, settings.limit, settings.visual_analysis)
+                   settings.maximum, settings.score, settings.limit, settings.visual_analysis,
+                   low_vram=settings.low_vram)

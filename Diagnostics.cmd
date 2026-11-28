@@ -7,5 +7,5 @@ if not exist ".venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-".venv\Scripts\python.exe" -m streamclip doctor
+".venv\Scripts\python.exe" -m streamclip doctor %*
 pause

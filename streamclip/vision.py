@@ -95,16 +95,17 @@ def strongest_motion(paths, start, stop):
     return None
 
 
-def extract_frames(job, start, end, stop, *, interval=1, scan_motion=False):
+def extract_frames(job, start, end, stop, *, interval=1, scan_motion=False, low_vram=False):
     from PIL import Image, ImageDraw, ImageFont
 
     rate = MOTION_RATE if scan_motion else 1 / interval
+    max_width, max_height = (336, 240) if low_vram else (448, 320)
     with tempfile.TemporaryDirectory(prefix='frames-', dir=job.directory) as scratch:
         directory = Path(scratch)
         command('ffmpeg', '-nostdin', '-hide_banner', '-v', 'error', '-ss', f'{start:.3f}',
                 *source_args(job.source), '-map', f'0:{job.meta["video_index"]}', '-an',
                 '-t', f'{end - start:.3f}', '-frames:v', math.ceil((end - start) * rate),
-                '-vf', f'fps={rate:g}:start_time=0,scale=448:320:force_original_aspect_ratio=decrease:'
+                '-vf', f'fps={rate:g}:start_time=0,scale={max_width}:{max_height}:force_original_aspect_ratio=decrease:'
                        'force_divisible_by=2,setsar=1',
                 '-q:v', '4', '-start_number', '0', directory / '%03d.jpg', stop=stop)
         paths = sorted(directory.glob('*.jpg'))
@@ -198,6 +199,8 @@ def rank_visual(job, options, ollama, digest, stop, notify):
         return []
     batches = list(windows(job.duration))
     mode = ['fast'] if options.fast_vision else []
+    if options.low_vram:
+        mode.append('low-vram')
     directory = job.directory / 'visual-blocks' / key([VISION_VERSION, digest, *mode])
     write_json(directory / 'model.json', {'tag': VISION_MODEL, 'digest': digest, 'version': VISION_VERSION})
     blocks = []
@@ -213,7 +216,8 @@ def rank_visual(job, options, ollama, digest, stop, notify):
         if path.exists():
             return read_json(path)
         check_source(job.meta['source'])
-        frames = extract_frames(job, start, end, stop, interval=interval, scan_motion=scan_motion)
+        frames = extract_frames(job, start, end, stop, interval=interval, scan_motion=scan_motion,
+                                low_vram=options.low_vram)
         clips = []
         if frames.images:
             prompt = ('На каждом листе кадры идут слева направо, сверху вниз. Листы идут по времени. '
@@ -222,7 +226,7 @@ def rank_visual(job, options, ollama, digest, stop, notify):
                       + task)
             used_model = True
             clips = ollama.clip_response(VISION_MODEL, system, {'content': prompt, 'images': frames.images},
-                                         context=16384)
+                                         context=12288 if options.low_vram else 16384)
         check_source(job.meta['source'])
         result = {'frame_count': frames.count, 'clips': clips, 'motion': frames.motion}
         write_json(path, result)

@@ -35,6 +35,13 @@ def row(first, last, score=85):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_low_vram_caps_whisper_without_replacing_lighter_models(self):
+        for name in ('large-v3', 'turbo', 'medium', 'small', 'base', 'tiny'):
+            with self.subTest(model=name):
+                self.assertEqual(name, options(whisper_model=name).effective_whisper_model)
+                effective = 'medium' if name in ('large-v3', 'turbo') else name
+                self.assertEqual(effective, options(whisper_model=name, low_vram=True).effective_whisper_model)
+
     def test_webcam_box_requires_two_agreeing_frames(self):
         self.assertEqual([2, 202, 206, 510], stable_box([[0, 200, 200, 500], [4, 204, 212, 520], []]))
         self.assertIsNone(stable_box([[0, 200, 200, 500], [700, 200, 900, 500], [0, 0, 1000, 1000]]))
@@ -303,7 +310,7 @@ class ResumeTests(unittest.TestCase):
         with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'] * 3, 10, (8, 20))) as extract:
             clip, = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
         extract.assert_called_once()
-        self.assertEqual({'interval': 1, 'scan_motion': False}, extract.call_args.kwargs)
+        self.assertEqual({'interval': 1, 'scan_motion': False, 'low_vram': False}, extract.call_args.kwargs)
         self.assertEqual((1, 8), (clip['start'], clip['end']))
 
     def test_film_vision_uses_narrative_prompt(self):
@@ -315,6 +322,28 @@ class ResumeTests(unittest.TestCase):
             clip, = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
         self.assertEqual(FILM_VISION_SYSTEM, ollama.clip_response.call_args.args[1])
         self.assertEqual('video', clip['origin'])
+
+    def test_low_vram_uses_smaller_frames_and_context(self):
+        self.job.meta.update(duration=18.0, audio=[], options=options(visual_analysis=True, low_vram=True).__dict__)
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        ollama.clip_response.return_value = [row(0, 10)]
+        with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'], 18)) as extract:
+            pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertTrue(extract.call_args.kwargs['low_vram'])
+        self.assertEqual(12288, ollama.clip_response.call_args.kwargs['context'])
+
+    def test_low_vram_transcription_reuses_cache_for_medium(self):
+        lean = options(low_vram=True)
+        medium = options(whisper_model='medium')
+        signature = self.job.meta['source']
+        self.assertEqual(pipeline.transcript_id(self.settings, signature, medium),
+                         pipeline.transcript_id(self.settings, signature, lean))
+        with patch('streamclip.transcribe.load_whisper') as engine, \
+                patch('streamclip.transcribe.extract_audio'), patch('streamclip.transcribe.decode', return_value={'segments': []}):
+            engine.return_value.__enter__.return_value = (object(), 'cpu')
+            transcribe(self.job, lean, Event(), self.report)
+        engine.assert_called_once_with('medium', 'cpu')
 
     def test_bridge_requires_visual_confirmation_covering_both_events(self):
         self.job.meta.update(duration=45.0, audio=[], options=options(visual_analysis=True).__dict__)

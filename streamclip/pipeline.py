@@ -25,7 +25,7 @@ STATUSES = ('pending', 'approved', 'rejected')
 
 
 def transcript_id(settings, signature, options):
-    identity = [ASR_VERSION, signature, options.whisper_model, options.device, options.audio_track,
+    identity = [ASR_VERSION, signature, options.effective_whisper_model, options.device, options.audio_track,
                 settings.chunk_seconds]
     if options.speech_language is None:
         identity.append('auto-language')
@@ -48,9 +48,13 @@ def prepare_job(settings, source, options):
     use_vision = params.pop('visual_analysis')
     fast_vision = params.pop('fast_vision')
     recording_type = params.pop('recording_type')
+    low_vram = params.pop('low_vram')
+    params['whisper_model'] = options.effective_whisper_model
     identity = [asr, PROMPT_VERSION, params, OLLAMA_MODEL]
     if recording_type != 'stream':
         identity.append(recording_type)
+    if low_vram:
+        identity.append('low-vram')
     if use_vision:
         identity.extend((VISION_MODEL, VISION_VERSION))
         if fast_vision:

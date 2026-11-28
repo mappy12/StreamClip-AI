@@ -92,7 +92,7 @@ def managed_ollama(settings):
                     process.wait()
 
 
-def doctor(settings):
+def doctor(settings, *, low_vram=False):
     checks = [
         ('FFmpeg', lambda: command('ffmpeg', '-version').splitlines()[0]),
         ('FFprobe', lambda: command('ffprobe', '-version').splitlines()[0]),
@@ -111,7 +111,10 @@ def doctor(settings):
 
     def whisper_check():
         import whisper
-        _, path, _ = weights_info(whisper, settings.whisper_model)
+        options = AnalysisOptions.from_settings(settings)
+        if low_vram:
+            options = replace(options, low_vram=True)
+        _, path, _ = weights_info(whisper, options.effective_whisper_model)
         if not path.is_file():
             raise AppError(f'Нет весов модели: {path}')
         return f'{whisper.__version__}, найден {path.name}'
@@ -168,7 +171,8 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     serve = commands.add_parser('serve', help='Запустить Gradio и локальный Ollama')
     serve.add_argument('--browser', action='store_true')
-    commands.add_parser('doctor', help='Проверить библиотеки, CUDA, NVENC и Ollama')
+    diagnostics = commands.add_parser('doctor', help='Проверить библиотеки, CUDA, NVENC и Ollama')
+    diagnostics.add_argument('--low-vram', action='store_true', help='Проверить модель профиля на 8 ГБ')
     weights = commands.add_parser('weights', help='Скачать или проверить веса OpenAI Whisper')
     weights.add_argument('model', choices=MODELS)
     qwen = commands.add_parser('qwen', help='Скачать локальную модель из каталога Ollama')
@@ -179,18 +183,19 @@ def main():
     src.add_argument('--job')
     analyze.add_argument('--transcribe-only', action='store_true')
     analyze.add_argument('--film', action='store_true', help='Искать сюжетные сцены фильма вместо моментов стрима')
+    analyze.add_argument('--low-vram', action='store_true', help='Использовать профиль на 8 ГБ видеопамяти')
     visual = analyze.add_mutually_exclusive_group()
     visual.add_argument('--visual', action='store_true', help='Подробный анализ картинки для нового исходника')
     visual.add_argument('--visual-fast', action='store_true', help='Быстрый анализ картинки для нового исходника')
     args = parser.parse_args()
-    if args.command == 'analyze' and args.job and (args.film or args.visual or args.visual_fast):
-        analyze.error('--film, --visual и --visual-fast используйте с --source. При --job действуют сохранённые настройки.')
+    if args.command == 'analyze' and args.job and (args.film or args.visual or args.visual_fast or args.low_vram):
+        analyze.error('Профиль и режим анализа задаются с --source. При --job действуют сохранённые настройки.')
     try:
         settings = load_settings()
         configure_logging(settings)
         if args.command == 'doctor':
             with managed_ollama(settings):
-                return doctor(settings)
+                return doctor(settings, low_vram=args.low_vram)
         if args.command == 'weights':
             download_model(args.model)
         elif args.command == 'qwen':
@@ -201,6 +206,8 @@ def main():
                 launch(settings, inbrowser=args.browser)
         elif args.command == 'analyze':
             options = AnalysisOptions.from_settings(settings)
+            if args.low_vram:
+                options = replace(options, low_vram=True)
             if args.film:
                 options = replace(options, recording_type='film')
             if args.visual or args.visual_fast:

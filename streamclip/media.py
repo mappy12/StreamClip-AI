@@ -18,8 +18,28 @@ SUBTITLE_STYLES = {
     'outline': ('&H00FFFFFF', '&H00FFFFFF', '&H00000000', '&H80000000', 1, 3, 1),
     'yellow': ('&H0000DEFF', '&H0000DEFF', '&H00000000', '&H80000000', 1, 4, 1),
     'box': ('&H00FFFFFF', '&H00FFFFFF', '&H28000000', '&H28000000', 3, 4, 0),
+    'solid_box': ('&H00FFFFFF', '&H00FFFFFF', '&H00000000', '&H00000000', 3, 5, 0),
 }
 SUBTITLE_MODES = ('words', 'phrases')
+
+
+@dataclass(frozen=True)
+class SubtitleAppearance:
+    font: str
+    style: str = 'outline'
+    size: int = 100
+
+    def __post_init__(self):
+        if not isinstance(self.font, str) or not re.fullmatch(r'[\w .-]{1,48}', self.font):
+            raise AppError('Выберите шрифт субтитров.')
+        if not isinstance(self.style, str) or self.style not in SUBTITLE_STYLES:
+            raise AppError('Выберите оформление субтитров.')
+        if type(self.size) not in (int, float) or not 60 <= self.size <= 160 or self.size != int(self.size):
+            raise AppError('Размер субтитров должен быть от 60% до 160%.')
+
+    @property
+    def cache_options(self):
+        return [] if self.style == 'outline' and self.size == 100 else [self.style, int(self.size)]
 
 
 def check_stop(stop):
@@ -141,10 +161,12 @@ def word_cues(words, start, end):
                 yield first, first + step, [{'text': token}]
 
 
-def write_ass(path, words, start, end, width, height, font, *, style='outline', mode='phrases'):
+def write_ass(path, words, start, end, width, height, font, *, style='outline', mode='phrases', bottom=None,
+              size_percent=100):
     vertical = height > width
-    size = round(width * (0.053 if vertical else 0.031))
-    bottom = round(height * (0.17 if vertical else 0.075))
+    size = max(1, round(width * (0.053 if vertical else 0.031) * size_percent / 100))
+    if bottom is None:
+        bottom = round(height * (0.17 if vertical else 0.075))
     primary, secondary, border, back, border_style, outline, shadow = SUBTITLE_STYLES[style]
     header = (
         '[Script Info]\nScriptType: v4.00+\nWrapStyle: 0\nScaledBorderAndShadow: yes\n'
@@ -158,7 +180,8 @@ def write_ass(path, words, start, end, width, height, font, *, style='outline', 
         '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
     )
     events = []
-    cues = word_cues(words, start, end) if mode == 'words' else subtitle_cues(words, start, end, 34 if vertical else 54)
+    line_width = round((34 if vertical else 54) * 100 / size_percent)
+    cues = word_cues(words, start, end) if mode == 'words' else subtitle_cues(words, start, end, line_width)
     for left, right, group in cues:
         first, last = clock_time(left), clock_time(right)
         if last <= first:
@@ -196,9 +219,53 @@ def detect_encoder(selection='auto'):
     return 'libx264'
 
 
+def vertical_layout(width, height, layout, focus):
+    small_w, small_h = width // 4, height // 4
+    background = (f'[bg]scale={small_w}:{small_h}:force_original_aspect_ratio=increase,'
+                  f'crop={small_w}:{small_h},gblur=sigma={width / 108:.2f},'
+                  f'scale={width}:{height},eq=brightness=-0.18[background]')
+    if layout == 'blur':
+        return (f'split=2[bg][main];{background};'
+                f'[main]scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2[whole];'
+                '[background][whole]overlay=(W-w)/2:(H-h)/2')
+
+    overview_height = height // 3 // 2 * 2
+    overview_top = focus_overview_top(height)
+    return (f'split=3[bg][main][overview];{background};'
+            f'[main]scale={width}:{width}:force_original_aspect_ratio=increase:force_divisible_by=2,'
+            f'crop={width}:{width}:(iw-ow)*{focus / 100:.2f}:(ih-oh)/2[close];'
+            '[background][close]overlay=0:0[with_close];'
+            f'[overview]scale={width}:{overview_height}:force_original_aspect_ratio=decrease:'
+            'force_divisible_by=2[whole];'
+            f'[with_close][whole]overlay=(W-w)/2:{overview_top}+({overview_height}-h)/2')
+
+
+def focus_overview_top(height):
+    return round(height * .65)
+
+
+def webcam_layout(width, height, box):
+    left, top, right, bottom = (coordinate / 1000 for coordinate in box)
+    camera_height = int(height * .40) // 2 * 2
+    game_height = height - camera_height
+    camera = (f'crop=iw*{right - left:.3f}:ih*{bottom - top:.3f}:iw*{left:.3f}:ih*{top:.3f},'
+              f'scale={width}:{camera_height}:force_original_aspect_ratio=increase:force_divisible_by=2,'
+              f'crop={width}:{camera_height},setsar=1')
+    if left <= .035 and right <= .30:
+        game = f'crop=iw*{1 - right:.3f}:ih:iw*{right:.3f}:0'
+    elif right >= .965 and left >= .70:
+        game = f'crop=iw*{left:.3f}:ih:0:0'
+    else:
+        game = (f'drawbox=x=iw*{left:.3f}:y=ih*{top:.3f}:w=iw*{right - left:.3f}:'
+                f'h=ih*{bottom - top:.3f}:color=0x10141c:t=fill')
+    return (f'split=2[camera_src][game_src];[camera_src]{camera}[camera];'
+            f'[game_src]{game},scale={width}:{game_height}:force_original_aspect_ratio=increase:force_divisible_by=2,'
+            f'crop={width}:{game_height},setsar=1[game];[camera][game]vstack')
+
+
 def render(path, output, *, start, end, video_index, audio_track, dimensions, layout,
            words, subtitles, font, encoder, signature, preview=False, stop=None,
-           subtitle_style='outline', subtitle_mode='phrases'):
+           subtitle_style='outline', subtitle_mode='phrases', subtitle_size=100, focus=50, webcam_box=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     width, height = dimensions
     filters = []
@@ -208,16 +275,24 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
             height += height % 2
             filters.append('pad=ceil(iw/2)*2:ceil(ih/2)*2')
     else:
-        aspect = 'increase' if layout == 'crop' else 'decrease'
-        filters.extend(["fps=30", "scale='max(2,trunc(iw*sar/2)*2)':ih", 'setsar=1',
-                        f'scale={width}:{height}:force_original_aspect_ratio={aspect}:force_divisible_by=2'])
-        filters.append(f'crop={width}:{height}' if layout == 'crop'
-                       else f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black')
+        filters.extend(['fps=20' if preview else 'fps=30', "scale='max(2,trunc(iw*sar/2)*2)':ih", 'setsar=1'])
+        if layout == 'webcam':
+            filters.append(webcam_layout(width, height, webcam_box))
+        elif layout in ('blur', 'focus'):
+            filters.append(vertical_layout(width, height, layout, focus))
+        else:
+            aspect = 'increase' if layout == 'crop' else 'decrease'
+            filters.append(f'scale={width}:{height}:force_original_aspect_ratio={aspect}:force_divisible_by=2')
+            filters.append(f'crop={width}:{height}' if layout == 'crop'
+                           else f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black')
     with tempfile.TemporaryDirectory(prefix='render-', dir=output.parent) as scratch:
         cwd = Path(scratch)
         if subtitles and words:
+            caption_bottom = height - focus_overview_top(height) + round(height * .015) if layout == 'focus' else None
+            if layout == 'webcam':
+                caption_bottom = round(height * .12)
             write_ass(cwd / 'captions.ass', words, start, end, width, height, font,
-                      style=subtitle_style, mode=subtitle_mode)
+                      style=subtitle_style, mode=subtitle_mode, bottom=caption_bottom, size_percent=subtitle_size)
             filters.append('ass=captions.ass')
         temp = cwd / 'video.mp4'
         args = ['-nostdin', '-hide_banner', '-v', 'error', '-y', '-ss', f'{start:.3f}',

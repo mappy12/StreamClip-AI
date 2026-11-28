@@ -8,6 +8,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODELS = ('large-v3', 'turbo', 'medium', 'small', 'base', 'tiny')
 OLLAMA_MODEL = 'qwen3:4b'
 VISION_MODEL = 'qwen3-vl:4b-instruct'
+RECORDING_TYPES = {'stream': 'Стрим', 'film': 'Фильм'}
 
 
 class AppError(RuntimeError):
@@ -80,6 +81,8 @@ class AnalysisOptions:
     score: int
     limit: int
     visual_analysis: bool = False
+    fast_vision: bool = False
+    recording_type: str = 'stream'
 
     def __post_init__(self):
         if self.whisper_model not in MODELS or self.device not in ('auto', 'cuda', 'cpu'):
@@ -92,6 +95,14 @@ class AnalysisOptions:
             raise AppError('Минимальная длительность должна быть не больше максимальной.')
         if type(self.visual_analysis) is not bool:
             raise AppError('Укажите, нужно ли анализировать картинку.')
+        if type(self.fast_vision) is not bool or (self.fast_vision and not self.visual_analysis):
+            raise AppError('Быстрый режим требует анализа картинки.')
+        if self.recording_type not in RECORDING_TYPES:
+            raise AppError('Выберите тип записи: стрим или фильм.')
+
+    @property
+    def speech_language(self):
+        return 'ru' if self.recording_type == 'stream' else None
 
     @classmethod
     def from_settings(cls, settings):

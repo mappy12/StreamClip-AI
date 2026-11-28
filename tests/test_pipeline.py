@@ -11,12 +11,14 @@ from unittest.mock import Mock, patch
 import wave
 
 from streamclip import pipeline
-from streamclip.media import command, detect_encoder, extract_audio, probe, validate_bounds, write_ass
-from streamclip.rank import Ollama, analysis_windows, distinct_clips, parse_response, to_candidate
+from streamclip.media import SubtitleAppearance, command, detect_encoder, extract_audio, probe, validate_bounds, write_ass
+from streamclip.rank import FILM_SYSTEM, Ollama, analysis_windows, distinct_clips, parse_response, to_candidate
 from streamclip.settings import AnalysisOptions, AppError, Stopped, VISION_MODEL, load_settings
 from streamclip.storage import Job, check_source, file_lock, read_json, source_signature, write_json
 from streamclip.transcribe import UNITS_VERSION, combine_words, owned_words, speech_units, transcribe
-from streamclip.vision import FrameBatch, Observation, bridge_pairs, motion_reviews, visual_candidate, windows
+from streamclip.vision import (FILM_SYSTEM as FILM_VISION_SYSTEM, FrameBatch, Observation, bridge_pairs,
+                               motion_reviews, visual_candidate, windows)
+from streamclip.webcam import refine_box, stable_box
 
 
 def options(**changes):
@@ -33,6 +35,27 @@ def row(first, last, score=85):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_webcam_box_requires_two_agreeing_frames(self):
+        self.assertEqual([2, 202, 206, 510], stable_box([[0, 200, 200, 500], [4, 204, 212, 520], []]))
+        self.assertIsNone(stable_box([[0, 200, 200, 500], [700, 200, 900, 500], [0, 0, 1000, 1000]]))
+
+    def test_webcam_edges_exclude_background_around_approximate_box(self):
+        from PIL import Image, ImageDraw
+
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for index, color in enumerate(('blue', 'green', 'black')):
+                path = Path(directory) / f'{index}.png'
+                frame = Image.new('RGB', (400, 250), color)
+                ImageDraw.Draw(frame).rectangle((0, 50, 79, 129), fill='white')
+                frame.save(path)
+                paths.append(path)
+            left, top, right, bottom = refine_box([0, 180, 222, 552], paths)
+            self.assertEqual(0, left)
+            self.assertTrue(196 <= top <= 210, top)
+            self.assertTrue(192 <= right <= 201, right)
+            self.assertTrue(512 <= bottom <= 524, bottom)
+
     def test_relative_bounds_allow_context_within_the_recording(self):
         self.assertEqual((57.25, 92.75), validate_bounds(-3, 32.5, 110, origin=60.25))
         self.assertEqual((61.03, 110.0306), validate_bounds(1, 50.001, 110.0306, origin=60.03))
@@ -121,6 +144,12 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(['пришла.'], [x['text'] for x in right])
         self.assertEqual('Коза пришла.', speech_units(combine_words([left, right]))[0]['text'])
 
+    def test_film_uses_narrative_prompt(self):
+        window = next(analysis_windows(simple_units(), 35))
+        with patch.object(Ollama, 'clip_response') as response:
+            Ollama(11434, 10).select(window, options(recording_type='film'))
+        self.assertEqual(FILM_SYSTEM, response.call_args.args[1])
+
     def test_splits_uninterrupted_speech_at_whole_words(self):
         words = [{'start': i / 2, 'end': (i + 1) / 2, 'text': f'слово{i}'} for i in range(160)]
         words[19]['text'] += ','
@@ -175,6 +204,21 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(2, extract.call_count)
         self.assertEqual([6.5, 60.5], [word['start'] for word in transcript['words']])
         self.assertEqual(transcript, read_json(self.job.transcript_dir / 'transcript.json'))
+
+    def test_film_distinguishes_auto_language_transcript_from_stream(self):
+        stream, film = options(), options(recording_type='film')
+        signature = self.job.meta['source']
+        legacy_key = pipeline.key([1, signature, stream.whisper_model, stream.device, stream.audio_track,
+                                   self.settings.chunk_seconds])
+        self.assertEqual(legacy_key, pipeline.transcript_id(self.settings, signature, stream))
+        self.assertNotEqual(legacy_key, pipeline.transcript_id(self.settings, signature, film))
+        result = {'segments': []}
+        with patch('streamclip.transcribe.load_whisper') as engine, \
+                patch('streamclip.transcribe.extract_audio'), patch('streamclip.transcribe.decode', return_value=result) as decode:
+            engine.return_value.__enter__.return_value = (object(), 'cpu')
+            transcript = transcribe(self.job, film, Event(), self.report)
+        self.assertTrue(all(call.args[-1] is None for call in decode.call_args_list))
+        self.assertEqual('auto', transcript['language'])
 
     def test_recovers_ranking_after_error_and_preserves_manual_review(self):
         stop = Event()
@@ -251,6 +295,27 @@ class ResumeTests(unittest.TestCase):
         self.assertLessEqual(clip['start'], 9.5)
         self.assertGreaterEqual(clip['end'], 10.75)
 
+    def test_fast_vision_keeps_base_sampling_without_detail_pass(self):
+        self.job.meta.update(duration=20.0, audio=[], options=options(visual_analysis=True, fast_vision=True).__dict__)
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        ollama.clip_response.return_value = [row(3, 5)]
+        with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'] * 3, 10, (8, 20))) as extract:
+            clip, = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        extract.assert_called_once()
+        self.assertEqual({'interval': 1, 'scan_motion': False}, extract.call_args.kwargs)
+        self.assertEqual((1, 8), (clip['start'], clip['end']))
+
+    def test_film_vision_uses_narrative_prompt(self):
+        self.job.meta.update(duration=18.0, audio=[], options=options(visual_analysis=True, recording_type='film').__dict__)
+        ollama = Mock()
+        ollama.model_digest.return_value = 'f' * 64
+        ollama.clip_response.return_value = [row(1, 10)]
+        with patch('streamclip.vision.extract_frames', return_value=FrameBatch(['sheet'], 18)):
+            clip, = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual(FILM_VISION_SYSTEM, ollama.clip_response.call_args.args[1])
+        self.assertEqual('video', clip['origin'])
+
     def test_bridge_requires_visual_confirmation_covering_both_events(self):
         self.job.meta.update(duration=45.0, audio=[], options=options(visual_analysis=True).__dict__)
         for index, bridge_result in enumerate(([row(1, 22)], [row(9, 22)], [])):
@@ -305,9 +370,88 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(dialogues[0][2], dialogues[1][1])
         self.assertEqual(dialogues[1][2], dialogues[2][1])
 
+    def test_subtitle_appearance_changes_preview_and_export_without_changing_timestamps(self):
+        row = pipeline.review(self.job, None, 30, 34, 'Клип', 'approved')
+        appearance = SubtitleAppearance('Verdana', 'solid_box', 150)
+        write_json(self.job.transcript_dir / 'transcript.json', {'words': [
+            {'start': 31, 'end': 32, 'text': 'Проверка'}]})
+        self.job.meta['video_index'] = 0
+        with patch('streamclip.pipeline.render_clip') as render:
+            pipeline.preview(self.settings, self.job, 0, 4, 'shorts', 'fit', True, 'cpu', Event(),
+                             candidate_id=row['id'], appearance=appearance)
+            pipeline.export(self.settings, self.job, 'shorts', 'fit', True, 'cpu', Event(), self.report,
+                            appearance=appearance)
+        for call in render.call_args_list:
+            self.assertEqual((30, 34), call.args[3:5])
+            self.assertEqual(appearance, call.kwargs['appearance'])
+        ass = self.settings.root / 'styled.ass'
+        write_ass(ass, [{'start': 31, 'end': 32, 'text': 'Проверка'}], 30, 34, 1080, 1920, appearance.font,
+                  style=appearance.style, size_percent=appearance.size)
+        content = ass.read_text(encoding='utf-8-sig')
+        self.assertIn('Style: Dialogue,Verdana,86,', content)
+        self.assertIn(',3,5,0,2,', content)
+        self.assertIn('Dialogue: 0,00:00:01.00,00:00:02.00', content)
+
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'требуются FFmpeg и FFprobe')
 class MediaIntegrationTests(unittest.TestCase):
+    def test_webcam_shorts_exports_a_camera_panel_and_falls_back_without_camera(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root)
+            source = root / 'webcam-demo.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=640x360:rate=24',
+                    '-vf', 'drawbox=0:70:128:144:red:t=fill', '-t', '2', '-c:v', 'libx264', source)
+            job = pipeline.prepare_job(settings, source, options(visual_analysis=True))
+            pipeline.review(job, None, 0, .75, 'Есть камера', 'approved')
+            pipeline.review(job, None, 1, 1.75, 'Нет камеры', 'approved')
+            report = Mock()
+            with patch('streamclip.pipeline.locate_webcam', side_effect=[[0, 193, 200, 595], None]):
+                exports = pipeline.export(settings, job, 'shorts', 'webcam', False, 'cpu', Event(), report)
+            self.assertIn('веб-камера не найдена', report.call_args.args[1])
+            self.assertEqual([(1080, 1920)] * 2, [probe(output).dimensions for output in exports])
+            from PIL import Image
+            frame = root / 'camera-frame.png'
+            command('ffmpeg', '-v', 'error', '-i', exports[0], '-frames:v', '1', frame)
+            with Image.open(frame) as pixels:
+                self.assertGreater(pixels.getpixel((540, 350))[0], 200)
+                self.assertGreater(pixels.getpixel((540, 760))[0], 200)
+                self.assertGreater(pixels.getpixel((540, 774))[2], 200)
+                self.assertGreater(pixels.getpixel((540, 1440))[2], 200)
+
+    def test_shorts_layouts_keep_an_overview_and_save_focus_per_clip(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root)
+            source = root / 'panorama.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=640x360:rate=24',
+                    '-vf', 'drawbox=0:0:120:360:red:t=fill,drawbox=520:0:120:360:lime:t=fill',
+                    '-t', '2', '-c:v', 'libx264', source)
+            job = pipeline.prepare_job(settings, source, options(visual_analysis=True))
+            first = pipeline.review(job, None, 0, .75, 'Левый', 'approved', focus=0)
+            second = pipeline.review(job, None, 1, 1.75, 'Правый', 'approved', focus=100)
+            self.assertEqual([0, 100], [row['focus'] for row in job.candidates()])
+            stop = Event()
+            a = pipeline.preview(settings, job, 0, .75, 'shorts', 'focus', False, 'cpu', stop,
+                                 candidate_id=first['id'])
+            b = pipeline.preview(settings, job, 0, .75, 'shorts', 'focus', False, 'cpu', stop,
+                                 candidate_id=first['id'], focus=100)
+            self.assertNotEqual(a, b)
+            blurred = pipeline.preview(settings, job, 0, .75, 'shorts', 'blur', False, 'cpu', stop,
+                                       candidate_id=second['id'])
+            self.assertEqual((360, 640), probe(blurred).dimensions)
+            exports = pipeline.export(settings, job, 'shorts', 'focus', False, 'cpu', stop, Mock())
+            from PIL import Image
+            for index, video in enumerate(exports):
+                self.assertEqual((1080, 1920), probe(video).dimensions)
+                frame = root / f'frame-{index}.png'
+                command('ffmpeg', '-v', 'error', '-i', video, '-frames:v', '1', frame)
+                with Image.open(frame) as pixels:
+                    self.assertGreater(pixels.getpixel((80, 1440))[0], 200)
+                    self.assertGreater(pixels.getpixel((1000, 1440))[1], 200)
+                    region = (100, 500) if index == 0 else (980, 500)
+                    self.assertGreater(pixels.getpixel(region)[index], 200)
+
     def test_adds_subtitles_to_a_standalone_mov_and_reuses_transcription(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -328,7 +472,8 @@ class MediaIntegrationTests(unittest.TestCase):
                 job = transcribe_video.call_args.args[0]
             write_json(job.transcript_dir / 'transcript.json', transcription)
             with patch('streamclip.transcribe.load_whisper') as whisper:
-                white = pipeline.subtitle_video(settings, source, options(), 'box', 'phrases', stop, report)
+                white = pipeline.subtitle_video(settings, source, options(), 'box', 'phrases', stop, report,
+                                                font='Verdana', size=125)
                 whisper.assert_not_called()
             self.assertNotEqual(yellow, white)
             self.assertEqual((320, 180), probe(yellow).dimensions)

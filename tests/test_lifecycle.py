@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from streamclip.settings import AppError
-from streamclip.ui import ActiveWork, BrowserSessions, TAB_CLOSE_DELAY, format_edit_time, parse_edit_time
+from streamclip.ui import ActiveWork, BrowserSessions, TAB_CLOSE_DELAY, format_edit_time, next_pending, parse_edit_time
 
 
 class BrowserSessionsTests(unittest.TestCase):
@@ -49,6 +49,14 @@ class BrowserSessionsTests(unittest.TestCase):
 
 
 class EditTimeTests(unittest.TestCase):
+    def test_next_pending_skips_reviewed_and_wraps(self):
+        rows = [{'id': 'a', 'status': 'pending'}, {'id': 'b', 'status': 'approved'},
+                {'id': 'c', 'status': 'rejected'}, {'id': 'd', 'status': 'pending'}]
+        self.assertEqual('a', next_pending(rows, None))
+        self.assertEqual('d', next_pending(rows, 'a'))
+        self.assertEqual('a', next_pending(rows, 'd'))
+        self.assertIsNone(next_pending(rows[1:3], 'b'))
+
     def test_formats_and_parses_clip_times_to_milliseconds(self):
         for seconds, label in [(0, '00:00'), (71.21, '01:11,21'), (-3.005, '-00:03,005'), (5730, '95:30')]:
             with self.subTest(label=label):

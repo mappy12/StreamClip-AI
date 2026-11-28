@@ -84,13 +84,13 @@ def load_whisper(name, device):
             torch.cuda.empty_cache()
 
 
-def decode(model, device, audio):
+def decode(model, device, audio, language='ru'):
     import numpy as np
 
     # The chunk is already mono PCM at 16 kHz. Read it directly to avoid decoding twice.
     with wave.open(str(audio), 'rb') as file:
         samples = np.frombuffer(file.readframes(file.getnframes()), dtype='<i2').astype(np.float32) / 32768
-    return model.transcribe(samples, language='ru', task='transcribe', word_timestamps=True,
+    return model.transcribe(samples, language=language, task='transcribe', word_timestamps=True,
                             fp16=(device == 'cuda'), verbose=None, condition_on_previous_text=False)
 
 
@@ -148,6 +148,7 @@ def transcribe(job, options, stop, notify):
     target = transcript_dir / 'transcript.json'
     chunk_seconds = job.meta['chunk_seconds']
     total = math.ceil(job.duration / chunk_seconds)
+    language = options.speech_language
     with file_lock(transcript_dir / '.lock'):
         if target.exists():
             transcript = read_json(target)
@@ -158,7 +159,7 @@ def transcribe(job, options, stop, notify):
             return transcript
 
         if job.meta.get('audio') == []:
-            transcript = {'language': 'ru', 'duration': job.duration, 'words': [], 'units': [],
+            transcript = {'language': language or 'auto', 'duration': job.duration, 'words': [], 'units': [],
                           'units_version': UNITS_VERSION}
             write_json(target, transcript)
             notify('transcription', total, total, 'В записи нет звуковой дорожки.')
@@ -181,7 +182,7 @@ def transcribe(job, options, stop, notify):
                     if not audio.exists():
                         extract_audio(job.source, audio, offset, audio_end, options.audio_track, stop)
                     notify('transcription', done, total, f'Whisper ({device.upper()}): блок {index + 1} из {total}.')
-                    result = decode(model, device, audio)
+                    result = decode(model, device, audio, language)
                     check_source(job.meta['source'])
                     write_json(part, owned_words(result, offset, begin, end, job.duration, index))
                     audio.unlink(missing_ok=True)
@@ -190,7 +191,7 @@ def transcribe(job, options, stop, notify):
                     check_stop(stop)
                 del model
         words = combine_words(read_json(part) for part in parts)
-        transcript = {'language': 'ru', 'duration': job.duration, 'words': words,
+        transcript = {'language': language or 'auto', 'duration': job.duration, 'words': words,
                       'units': speech_units(words), 'units_version': UNITS_VERSION}
         write_json(target, transcript)
         return transcript

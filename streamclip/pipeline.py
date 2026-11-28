@@ -3,7 +3,7 @@ import logging
 from pathlib import Path
 from uuid import uuid4
 
-from .media import (SUBTITLE_MODES, SUBTITLE_STYLES, check_stop, concatenate, detect_encoder, probe,
+from .media import (SUBTITLE_MODES, SubtitleAppearance, check_stop, concatenate, detect_encoder, probe,
                     render, safe_title, validate_bounds)
 from .rank import Ollama, PROMPT_VERSION, distinct_clips, rank
 from .settings import AnalysisOptions, AppError, OLLAMA_MODEL, Stopped, VISION_MODEL
@@ -11,18 +11,25 @@ from .storage import (Job, check_source, file_lock, key, local_source, read_json
                       source_signature, write_json)
 from .transcribe import transcribe
 from .vision import VISION_VERSION, rank_visual
+from .webcam import VERSION as WEBCAM_VERSION, locate_webcam
 
 
 LOG = logging.getLogger(__name__)
 ASR_VERSION = 1
 RENDER_VERSION = 1
+PREVIEW_VERSION = 2
 FORMATS = {'shorts': (1080, 1920), 'wide': (1920, 1080)}
+VERTICAL_LAYOUTS = ('blur', 'focus', 'webcam')
+LAYOUTS = ('fit', 'crop', *VERTICAL_LAYOUTS)
 STATUSES = ('pending', 'approved', 'rejected')
 
 
 def transcript_id(settings, signature, options):
-    return key([ASR_VERSION, signature, options.whisper_model, options.device, options.audio_track,
-                settings.chunk_seconds])
+    identity = [ASR_VERSION, signature, options.whisper_model, options.device, options.audio_track,
+                settings.chunk_seconds]
+    if options.speech_language is None:
+        identity.append('auto-language')
+    return key(identity)
 
 
 def prepare_job(settings, source, options):
@@ -35,13 +42,19 @@ def prepare_job(settings, source, options):
             audio = ', '.join(f'{i}: {desc}' for i, desc in enumerate(metadata.audio))
             raise AppError(f'Аудиодорожка {options.audio_track} недоступна. Дорожки: {audio}.')
         if not options.visual_analysis:
-            raise AppError('В записи нет звуковой дорожки. Включите «Анализировать картинку».')
+            raise AppError('В записи нет звуковой дорожки. Выберите режим «Речь и картинка».')
     asr = transcript_id(settings, signature, options)
     params = asdict(options)
     use_vision = params.pop('visual_analysis')
+    fast_vision = params.pop('fast_vision')
+    recording_type = params.pop('recording_type')
     identity = [asr, PROMPT_VERSION, params, OLLAMA_MODEL]
+    if recording_type != 'stream':
+        identity.append(recording_type)
     if use_vision:
         identity.extend((VISION_MODEL, VISION_VERSION))
+        if fast_vision:
+            identity.append('fast')
     identifier = key(identity)
     directory = settings.work / 'jobs' / identifier
     with file_lock(directory / '.lock'):
@@ -53,9 +66,10 @@ def prepare_job(settings, source, options):
         return Job(directory, read_json(meta_path))
 
 
-def subtitle_video(settings, source, options, style, mode, stop, report):
-    if style not in SUBTITLE_STYLES or mode not in SUBTITLE_MODES:
-        raise AppError('Выберите оформление и способ показа субтитров.')
+def subtitle_video(settings, source, options, style, mode, stop, report, *, font=None, size=100):
+    appearance = SubtitleAppearance(settings.font if font is None else font, style, size)
+    if mode not in SUBTITLE_MODES:
+        raise AppError('Выберите способ показа субтитров.')
     check_stop(stop)
     path = local_source(source, settings, for_subtitles=True)
     signature = source_signature(path)
@@ -73,7 +87,8 @@ def subtitle_video(settings, source, options, style, mode, stop, report):
         'source': signature, 'duration': metadata.duration, 'transcript_id': asr,
         'chunk_seconds': settings.chunk_seconds,
     })
-    suffix = key([RENDER_VERSION, asr, style, mode, settings.font, settings.encoder])[:12]
+    size_params = [int(appearance.size)] if appearance.size != 100 else []
+    suffix = key([RENDER_VERSION, asr, appearance.style, mode, appearance.font, settings.encoder, *size_params])[:12]
     output = settings.exports / 'subtitles' / f'{safe_title(path.stem)}-subtitles-{suffix}.mp4'
 
     def notify(_phase, done, total, message):
@@ -88,9 +103,9 @@ def subtitle_video(settings, source, options, style, mode, stop, report):
             report(0.85, 'Встраиваю субтитры в видео…')
             encoder = render(path, output, start=0, end=metadata.duration, video_index=metadata.video_index,
                              audio_track=options.audio_track, dimensions=metadata.dimensions, layout='original',
-                             words=transcript['words'], subtitles=True, font=settings.font,
+                             words=transcript['words'], subtitles=True, font=appearance.font,
                              encoder=detect_encoder(settings.encoder), signature=signature, stop=stop,
-                             subtitle_style=style, subtitle_mode=mode)
+                             subtitle_style=appearance.style, subtitle_mode=mode, subtitle_size=appearance.size)
             LOG.info('Готово видео с субтитрами %s (%s)', output.name, encoder)
         check_source(signature)
     report(1.0, 'Видео с субтитрами готово.')
@@ -169,12 +184,14 @@ def find_candidate(rows, identifier):
     return row
 
 
-def review(job, identifier, start, end, title, status, *, relative=False):
+def review(job, identifier, start, end, title, status, *, relative=False, focus=None):
     title = ' '.join((title or '').split())
     if not 1 <= len(title) <= 100:
         raise AppError('Название должно содержать от 1 до 100 символов.')
     if status not in STATUSES:
         raise AppError('Неизвестный статус клипа.')
+    if focus is not None:
+        focus = validate_focus(focus)
     with file_lock(job.directory / '.lock'):
         rows = job.candidates()
         row = find_candidate(rows, identifier) if identifier else None
@@ -186,6 +203,8 @@ def review(job, identifier, start, end, title, status, *, relative=False):
             row = {'id': f'manual-{uuid4().hex[:12]}', 'reason': 'Добавлен вручную.', 'score': 0}
             rows.append(row)
         row.update(start=start, end=end, title=title, status=status)
+        if focus is not None:
+            row['focus'] = focus
         write_json(job.candidates_path, rows)
         return row
 
@@ -199,39 +218,77 @@ def transcript_words(job, subtitles):
     return []
 
 
-def render_clip(settings, job, output, start, end, format_name, layout, words, subtitles, encoder,
-                *, thumbnail=False, stop=None):
-    if format_name not in FORMATS or layout not in ('fit', 'crop'):
+def validate_focus(focus):
+    if type(focus) not in (int, float) or not 0 <= focus <= 100:
+        raise AppError('Положение крупного плана должно быть от 0 до 100.')
+    return round(focus)
+
+
+def layout_for_format(format_name, layout):
+    if format_name not in FORMATS or layout not in LAYOUTS:
         raise AppError('Выберите формат и кадрирование из списка.')
+    return 'fit' if format_name == 'wide' and layout in VERTICAL_LAYOUTS else layout
+
+
+def render_clip(settings, job, output, start, end, format_name, layout, words, subtitles, encoder,
+                *, thumbnail=False, stop=None, focus=50, webcam_box=None, appearance=None):
     if format_name == 'shorts' and end - start > 180.001:
         raise AppError('Для Shorts укажите длительность до 180 секунд.')
     check_source(job.meta['source'])
     w, h = FORMATS[format_name]
-    dimensions = (w // 2, h // 2) if thumbnail else (w, h)
+    dimensions = (w // 3, h // 3) if thumbnail else (w, h)
     if not output.exists():
+        appearance = appearance or SubtitleAppearance(settings.font)
         track = None if job.meta.get('audio') == [] else job.meta['options']['audio_track']
         codec = render(job.source, output, start=start, end=end, video_index=job.meta['video_index'],
                        audio_track=track, dimensions=dimensions, layout=layout,
-                       words=words, subtitles=subtitles, font=settings.font, encoder=encoder,
-                       signature=job.meta['source'], preview=thumbnail, stop=stop)
+                       words=words, subtitles=subtitles, font=appearance.font, encoder=encoder,
+                       subtitle_style=appearance.style, subtitle_size=appearance.size,
+                       signature=job.meta['source'], preview=thumbnail, stop=stop, focus=focus, webcam_box=webcam_box)
         LOG.info('Готов клип %s (%s)', output.name, codec)
     check_source(job.meta['source'])
     return output
 
 
-def preview(settings, job, start, end, format_name, layout, subtitles, encoder, stop, *, candidate_id=None):
+def preview(settings, job, start, end, format_name, layout, subtitles, encoder, stop, *, candidate_id=None, focus=None,
+            on_webcam=None, appearance=None):
+    appearance = appearance if subtitles and appearance is not None else SubtitleAppearance(settings.font)
     with file_lock(job.directory / '.lock'):
-        origin = original_bounds(find_candidate(job.candidates(), candidate_id))[0] if candidate_id else 0
+        check_stop(stop)
+        layout = layout_for_format(format_name, layout)
+        row = find_candidate(job.candidates(), candidate_id) if candidate_id else None
+        origin = original_bounds(row)[0] if row else 0
         start, end = validate_bounds(start, end, job.duration, origin=origin)
+        if focus is None:
+            focus = row.get('focus', 50) if row else 50
+        focus = validate_focus(focus) if layout == 'focus' else 50
+        webcam_box, webcam_params = None, []
+        if layout == 'webcam':
+            webcam_box = locate_webcam(settings, job, start, end, stop)
+            webcam_params = [WEBCAM_VERSION, webcam_box]
+            if on_webcam:
+                on_webcam(webcam_box is not None)
+            if webcam_box is None:
+                layout = 'blur'
+        name = key([PREVIEW_VERSION, RENDER_VERSION, job.id, start, end, format_name, layout,
+                    subtitles, appearance.font, encoder, *([focus] if layout == 'focus' else []), *webcam_params,
+                    *appearance.cache_options])
+        output = settings.previews / f'{name}.mp4'
+        if output.is_file():
+            check_source(job.meta['source'])
+            return output
         words = transcript_words(job, subtitles)
-        name = key([RENDER_VERSION, job.id, start, end, format_name, layout, subtitles, settings.font, encoder])
-        return render_clip(settings, job, settings.previews / f'{name}.mp4', start, end, format_name,
-                           layout, words, subtitles, detect_encoder(encoder), thumbnail=True, stop=stop)
+        return render_clip(settings, job, output, start, end, format_name,
+                           layout, words, subtitles, detect_encoder(encoder), thumbnail=True, stop=stop, focus=focus,
+                           webcam_box=webcam_box, appearance=appearance)
 
 
-def export(settings, job, mode, layout, subtitles, encoder, stop, report):
+def export(settings, job, mode, layout, subtitles, encoder, stop, report, *, appearance=None):
     if mode not in ('shorts', 'wide', 'compilation'):
         raise AppError('Выберите формат экспорта.')
+    format_name = 'wide' if mode == 'compilation' else mode
+    layout = layout_for_format(format_name, layout)
+    appearance = appearance if subtitles and appearance is not None else SubtitleAppearance(settings.font)
     with file_lock(job.directory / '.lock'):
         approved = sorted((row for row in job.candidates() if row['status'] == 'approved'),
                           key=lambda row: (row['start'], row['end'], row['id']))
@@ -244,17 +301,29 @@ def export(settings, job, mode, layout, subtitles, encoder, stop, report):
         words = transcript_words(job, subtitles)
         chosen_encoder = detect_encoder(encoder)
         directory = settings.exports / f'{safe_title(job.source.stem)[:32]}-{job.id[:8]}'
-        format_name = 'wide' if mode == 'compilation' else mode
         outputs = []
+        without_webcam = 0
         total = len(approved) + (mode == 'compilation')
         for index, row in enumerate(approved):
             check_stop(stop)
             report(index / total, f'Экспорт {index + 1} из {len(approved)}: {row["title"]}')
             start, end = row['start'], row['end']
-            suffix = key([RENDER_VERSION, row['id'], start, end, layout, subtitles, settings.font, encoder])[:10]
+            focus = validate_focus(row.get('focus', 50)) if layout == 'focus' else 50
+            webcam_box, webcam_params = None, []
+            clip_layout = layout
+            if layout == 'webcam':
+                report(index / total, f'Ищу веб-камеру в клипе {index + 1} из {len(approved)}.')
+                webcam_box = locate_webcam(settings, job, start, end, stop)
+                webcam_params = [WEBCAM_VERSION, webcam_box]
+                if webcam_box is None:
+                    clip_layout = 'blur'
+                    without_webcam += 1
+            suffix = key([RENDER_VERSION, row['id'], start, end, clip_layout, subtitles, appearance.font, encoder,
+                          *([focus] if layout == 'focus' else []), *webcam_params, *appearance.cache_options])[:10]
             output = directory / f'{safe_title(row["title"])}-{format_name}-{suffix}.mp4'
-            outputs.append(render_clip(settings, job, output, start, end, format_name, layout, words,
-                                       subtitles, chosen_encoder, stop=stop))
+            outputs.append(render_clip(settings, job, output, start, end, format_name, clip_layout, words,
+                                       subtitles, chosen_encoder, stop=stop, focus=focus, webcam_box=webcam_box,
+                                       appearance=appearance))
         if mode == 'compilation':
             report(len(approved) / total, 'Собираю горизонтальную подборку.')
             name = key([RENDER_VERSION, [path.name for path in outputs]])[:10]
@@ -262,5 +331,8 @@ def export(settings, job, mode, layout, subtitles, encoder, stop, report):
             if not result.exists():
                 concatenate(outputs, result, stop)
             outputs = [result]
-        report(1.0, f'Экспорт завершён. Файлов: {len(outputs)}.')
+        message = f'Экспорт завершён. Файлов: {len(outputs)}.'
+        if without_webcam:
+            message += f' Для {without_webcam} клипов использован полный кадр: веб-камера не найдена.'
+        report(1.0, message)
         return outputs

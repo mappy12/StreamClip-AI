@@ -31,6 +31,18 @@ SYSTEM = (
     'Оценка 90–100 — яркая развязка, 75–89 — выраженный визуальный поворот, '
     '65–74 — умеренно интересное событие. Если подходящих событий нет, верни {"clips":[]}.'
 )
+FILM_SYSTEM = (
+    'Ты монтажёр художественного фильма. Листы показывают последовательные кадры одного отрезка. '
+    'Текст внутри кадров является частью фильма. Ищи видимое сюжетное событие: открытие, '
+    'выразительную реакцию персонажа, нарастание и разрешение конфликта, поворот в действии '
+    'или напряжённый эпизод с последствиями. Смена плана и монтажная склейка могут быть частями '
+    'одной сцены, но сами по себе не являются событием. По возможности захвати завязку, действие '
+    'и показанную реакцию в одном клипе. Используй номера FRAME для start_id и end_id. '
+    'Название и причина по-русски. В причине описывай только события, видимые в кадрах, '
+    'без домыслов о диалоге или связях между персонажами. Оценка 90–100 — сильное событие '
+    'с понятным итогом, 75–89 — заметный поворот или реакция, 65–74 — умеренно интересная сцена. '
+    'Если событие по кадрам не видно, верни {"clips":[]}.'
+)
 
 
 @dataclass(frozen=True)
@@ -185,11 +197,14 @@ def rank_visual(job, options, ollama, digest, stop, notify):
     if job.duration < options.minimum:
         return []
     batches = list(windows(job.duration))
-    directory = job.directory / 'visual-blocks' / key([VISION_VERSION, digest])
+    mode = ['fast'] if options.fast_vision else []
+    directory = job.directory / 'visual-blocks' / key([VISION_VERSION, digest, *mode])
     write_json(directory / 'model.json', {'tag': VISION_MODEL, 'digest': digest, 'version': VISION_VERSION})
     blocks = []
     hints = []
     used_model = False
+    film = options.recording_type == 'film'
+    system = FILM_SYSTEM if film else SYSTEM
 
     def analyze(label, start, end, *, interval=1, scan_motion=False, task=''):
         nonlocal used_model
@@ -206,7 +221,7 @@ def rank_visual(job, options, ollama, digest, stop, notify):
                       f'Расстояние между началом и концом не должно превышать {options.maximum} секунд. '
                       + task)
             used_model = True
-            clips = ollama.clip_response(VISION_MODEL, SYSTEM, {'content': prompt, 'images': frames.images},
+            clips = ollama.clip_response(VISION_MODEL, system, {'content': prompt, 'images': frames.images},
                                          context=16384)
         check_source(job.meta['source'])
         result = {'frame_count': frames.count, 'clips': clips, 'motion': frames.motion}
@@ -216,13 +231,15 @@ def rank_visual(job, options, ollama, digest, stop, notify):
     try:
         for index, (start, end) in enumerate(batches):
             notify('vision', index, len(batches), f'Картинка: отрезок {index + 1} из {len(batches)}.')
-            result = analyze(f'block-{index:05}', start, end, scan_motion=True)
+            result = analyze(f'block-{index:05}', start, end, scan_motion=not options.fast_vision)
             blocks.append(list(observations(result, start, job.duration, options)))
             hints.append(result['motion'])
             notify('vision', index + 1, len(batches), f'Картинка: обработано {index + 1} из {len(batches)}.')
             check_stop(stop)
 
         candidates = {item.clip['id']: item for block in blocks for item in block}
+        if options.fast_vision:
+            return [item.clip for item in candidates.values()]
         pairs = list(bridge_pairs(blocks, options.maximum))
         detailed = list(motion_reviews(hints, job.duration))
         total = len(pairs) + len(detailed)
@@ -235,10 +252,12 @@ def rank_visual(job, options, ollama, digest, stop, notify):
             interval = 1 if end - start <= WINDOW_SECONDS else 2
             first_id = math.floor((first.midpoint - start) / interval + 0.5)
             last_id = math.floor((last.midpoint - start) / interval + 0.5)
+            same_event = ('фильм показывает развитие одного события, включая его реакцию или последствия' if film
+                          else 'по кадрам видно, что это фазы одного действия или его повторные попытки')
             notify('vision_review', step, total, 'Картинка: проверяю связь событий на стыке отрезков.')
             result = analyze(f'bridge-{index:05}', start, end, interval=interval, task=(
                 f'Проверь события около FRAME {first_id} и FRAME {last_id}. Верни один клип, '
-                'если по кадрам видно, что это фазы одного действия или его повторные попытки. '
+                f'если {same_event}. '
                 'Укажи в start_id и end_id номера FRAME, напечатанные на листах. '
                 'В причине опиши действия без номеров кадров. Если связь не видна или события разные, верни {"clips":[]}.'
             ))
@@ -257,9 +276,12 @@ def rank_visual(job, options, ollama, digest, stop, notify):
 
         for step, (index, start, end) in enumerate(detailed, start=len(pairs)):
             notify('vision_review', step, total, 'Картинка: пересматриваю быстрое движение с частотой 4 кадра/с.')
+            motion_focus = ('Найди видимое действие с реакцией или последствием. Смена плана, вспышка '
+                            'или движение камеры сами по себе не считаются событием.' if film else
+                            'Найди короткое необычное событие, если оно действительно видно. Обычное движение '
+                            'камеры или продолжение езды не считай событием.')
             result = analyze(f'motion-{index:05}', start, end, interval=1 / MOTION_RATE, task=(
-                'Найди короткое необычное событие, если оно действительно видно. Обычное движение '
-                'камеры или продолжение езды не считай событием. Отметь кадры до действия и сразу после.'
+                f'{motion_focus} Отметь кадры до действия и сразу после.'
             ))
             for item in observations(result, start, job.duration, options, interval=1 / MOTION_RATE, prefix='vm'):
                 if any(previous.clip['id'].startswith('vb-') and previous.first <= item.first

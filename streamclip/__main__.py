@@ -178,10 +178,13 @@ def main():
     src.add_argument('--source')
     src.add_argument('--job')
     analyze.add_argument('--transcribe-only', action='store_true')
-    analyze.add_argument('--visual', action='store_true', help='Добавить анализ картинки для нового исходника')
+    analyze.add_argument('--film', action='store_true', help='Искать сюжетные сцены фильма вместо моментов стрима')
+    visual = analyze.add_mutually_exclusive_group()
+    visual.add_argument('--visual', action='store_true', help='Подробный анализ картинки для нового исходника')
+    visual.add_argument('--visual-fast', action='store_true', help='Быстрый анализ картинки для нового исходника')
     args = parser.parse_args()
-    if args.command == 'analyze' and args.job and args.visual:
-        analyze.error('--visual используйте с --source. При --job действуют сохранённые настройки.')
+    if args.command == 'analyze' and args.job and (args.film or args.visual or args.visual_fast):
+        analyze.error('--film, --visual и --visual-fast используйте с --source. При --job действуют сохранённые настройки.')
     try:
         settings = load_settings()
         configure_logging(settings)
@@ -198,8 +201,10 @@ def main():
                 launch(settings, inbrowser=args.browser)
         elif args.command == 'analyze':
             options = AnalysisOptions.from_settings(settings)
-            if args.visual:
-                options = replace(options, visual_analysis=True)
+            if args.film:
+                options = replace(options, recording_type='film')
+            if args.visual or args.visual_fast:
+                options = replace(options, visual_analysis=True, fast_vision=args.visual_fast)
             job = (load_job(settings, args.job) if args.job else
                    prepare_job(settings, args.source, options))
             print(f'Задача: {job.id}\nФайлы: {job.directory}', flush=True)

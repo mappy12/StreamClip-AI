@@ -22,9 +22,10 @@ from .transcribe import cuda_test, download_model, weights_info
 LOG = logging.getLogger('streamclip')
 
 
-def configure_logging(settings):
+def configure_logging(settings, *, series_mode=False):
     settings.work.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(settings.work / 'streamclip.log', maxBytes=2_000_000,
+    filename = 'streamclip-shorts.log' if series_mode else 'streamclip.log'
+    handler = RotatingFileHandler(settings.work / filename, maxBytes=2_000_000,
                                   backupCount=2, encoding='utf-8')
     handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s %(message)s'))
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
@@ -60,7 +61,7 @@ def local_port_open(port):
 
 
 @contextmanager
-def managed_ollama(settings):
+def managed_ollama(settings, *, series_mode=False):
     executable = ollama_binary(settings)
     if local_port_open(settings.ollama_port):
         LOG.info('Используется ранее запущенный Ollama на 127.0.0.1:%s', settings.ollama_port)
@@ -70,7 +71,8 @@ def managed_ollama(settings):
         LOG.info('Ollama пока не установлен. Доступна локальная транскрипция.')
         yield
         return
-    with (settings.work / 'ollama.log').open('ab') as log:
+    filename = 'ollama-shorts.log' if series_mode else 'ollama.log'
+    with (settings.work / filename).open('ab') as log:
         process = subprocess.Popen([executable, 'serve'], env=ollama_environment(settings),
                                    stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -80,7 +82,7 @@ def managed_ollama(settings):
                     break
                 time.sleep(0.20)
             if process.poll() is not None:
-                LOG.warning('Ollama завершилась при запуске. См. work/ollama.log.')
+                LOG.warning('Ollama завершилась при запуске. См. work/%s.', filename)
             yield
         finally:
             if process.poll() is None:
@@ -171,6 +173,7 @@ def main():
     commands = parser.add_subparsers(dest='command', required=True)
     serve = commands.add_parser('serve', help='Запустить Gradio и локальный Ollama')
     serve.add_argument('--browser', action='store_true')
+    serve.add_argument('--series', action='store_true', help='Запустить отдельное окно «Ышортс»')
     diagnostics = commands.add_parser('doctor', help='Проверить библиотеки, CUDA, NVENC и Ollama')
     diagnostics.add_argument('--low-vram', action='store_true', help='Проверить модель профиля на 8 ГБ')
     weights = commands.add_parser('weights', help='Скачать или проверить веса OpenAI Whisper')
@@ -192,7 +195,13 @@ def main():
         analyze.error('Профиль и режим анализа задаются с --source. При --job действуют сохранённые настройки.')
     try:
         settings = load_settings()
-        configure_logging(settings)
+        series_mode = args.command == 'serve' and args.series
+        configure_logging(settings, series_mode=series_mode)
+        if series_mode:
+            ports = {settings.port, settings.ollama_port, settings.series_port, settings.series_ollama_port}
+            if len(ports) != 4:
+                raise AppError('Укажите для «Ышортс» отдельные series_port и series_ollama_port в config.toml.')
+            settings = replace(settings, port=settings.series_port, ollama_port=settings.series_ollama_port)
         if args.command == 'doctor':
             with managed_ollama(settings):
                 return doctor(settings, low_vram=args.low_vram)
@@ -202,8 +211,8 @@ def main():
             download_qwen(settings, VISION_MODEL if args.vision else OLLAMA_MODEL)
         elif args.command == 'serve':
             from .ui import launch
-            with managed_ollama(settings):
-                launch(settings, inbrowser=args.browser)
+            with managed_ollama(settings, series_mode=series_mode):
+                launch(settings, inbrowser=args.browser, series_mode=series_mode)
         elif args.command == 'analyze':
             options = AnalysisOptions.from_settings(settings)
             if args.low_vram:

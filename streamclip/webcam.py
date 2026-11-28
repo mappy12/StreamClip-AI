@@ -91,8 +91,17 @@ def refine_box(box, paths):
     return [round(value * 1000 / size) for value, size in zip(refined, (width, height) * 2)]
 
 
+def webcam_cache(job, start, end):
+    return job.directory / 'webcam' / f'{key([VERSION, start, end])}.json'
+
+
+def cached_webcam(job, start, end):
+    path = webcam_cache(job, start, end)
+    return read_json(path)['box'] if path.is_file() else None
+
+
 def locate_webcam(settings, job, start, end, stop):
-    cache = job.directory / 'webcam' / f'{key([VERSION, start, end])}.json'
+    cache = webcam_cache(job, start, end)
     check_stop(stop)
     check_source(job.meta['source'])
     if cache.is_file():

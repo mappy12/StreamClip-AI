@@ -10,16 +10,16 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from streamclip import banner, censor, censor_auto, pipeline
+from streamclip import banner, censor, censor_auto, pipeline, series
 from streamclip.media import SubtitleAppearance, command, detect_encoder, extract_audio, probe, validate_bounds, write_ass
 from streamclip.pacing import keep_ranges, keep_speech_ranges, scan_pauses
 from streamclip.rank import FILM_SYSTEM, Ollama, analysis_windows, distinct_clips, parse_response, to_candidate
 from streamclip.settings import AnalysisOptions, AppError, Stopped, VISION_MODEL, load_settings
-from streamclip.storage import Job, check_source, file_lock, load_job, read_json, source_signature, write_json
+from streamclip.storage import Job, check_source, file_lock, list_jobs, load_job, read_json, source_signature, write_json
 from streamclip.transcribe import UNITS_VERSION, combine_words, owned_words, speech_units, transcribe
 from streamclip.vision import (FILM_SYSTEM as FILM_VISION_SYSTEM, FrameBatch, Observation, bridge_pairs,
                                motion_reviews, visual_candidate, windows)
-from streamclip.webcam import refine_box, stable_box
+from streamclip.webcam import refine_box, stable_box, webcam_cache
 
 
 def options(**changes):
@@ -36,6 +36,31 @@ def row(first, last, score=85):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_series_adapts_count_to_forty_minutes_and_keeps_word_boundaries(self):
+        duration = 2400
+        words = [{'start': i + .15, 'end': i + .8, 'text': 'Итог.' if i % 11 == 4 else 'слово'}
+                 for i in range(duration)]
+        job = Mock(duration=duration)
+        engine = Mock()
+        engine.model_digest.side_effect = AppError('Модель выключена.')
+        rows, message = series.build_series(job, {'words': words}, 50, engine, Event(), Mock())
+        self.assertEqual(6, series.target_part_count(300, 50))
+        self.assertEqual(48, len(rows))
+        self.assertTrue(all(35 <= row['end'] - row['start'] <= 65 for row in rows))
+        self.assertEqual((0, duration), (rows[0]['start'], rows[-1]['end']))
+        self.assertEqual([row['end'] for row in rows[:-1]], [row['start'] for row in rows[1:]])
+        self.assertTrue(all(not any(word['start'] < row['end'] < word['end'] for word in words) for row in rows))
+        self.assertIn('таймкоды слов и паузы', message)
+
+    def test_series_context_prefers_a_completed_reply_to_a_question_or_conjunction(self):
+        words = [{'start': i + .1, 'end': i + .8, 'text': text} for i, text in enumerate(
+            ['Что', 'случилось?', 'Я', 'остался,', 'потому', 'что', 'дождался', 'помощи.', 'Новая', 'история'])]
+        marks = series.speech_boundaries(words, 10, [5])
+        slots = series.candidate_slots(marks, [5], 5, .8)
+        alternatives, = series.context_options(words, marks, slots, [5], 5)
+        self.assertEqual(['Что случилось? Я остался, потому что дождался помощи.'],
+                         [option['до'] for option in alternatives])
+
     def test_auto_censor_filters_classes_and_duplicate_boxes(self):
         import numpy as np
 
@@ -215,6 +240,44 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual([(63.3, 83.3), (63.3, 83.3)], [call.args[3:5] for call in render.call_args_list])
         self.assertEqual('approved', saved['status'])
 
+    def test_series_prefers_valid_semantic_boundary_and_resumes_from_saved_plan(self):
+        self.job.meta.update(duration=100, series_target=50)
+        words = [{'start': i + .12, 'end': i + .84, 'text': 'История закончилась.' if i == 51 else 'слово'}
+                 for i in range(100)]
+        engine = Mock()
+        engine.model_digest.return_value = 'a' * 64
+
+        def response(endpoint, payload):
+            self.assertEqual('/api/chat', endpoint)
+            groups = json.loads(payload['messages'][-1]['content'])
+            chosen = {slot: next((item['cut'] for item in group if item['до'].endswith('История закончилась.')), -1)
+                      for slot, group in groups.items()}
+            return {'message': {'content': json.dumps(chosen)}}
+
+        engine.request.side_effect = response
+        transcript = {'words': words, 'units': []}
+        write_json(self.job.transcript_dir / 'transcript.json', transcript)
+        with patch('streamclip.pipeline.transcribe', return_value=transcript) as recognize:
+            first = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=engine)
+            second = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=engine)
+        self.assertEqual(first, second)
+        self.assertEqual('Смысловая граница по Qwen3', first[0]['reason'])
+        self.assertAlmostEqual(51.98, first[0]['end'])
+        self.assertEqual(['approved', 'approved'], [row['status'] for row in first])
+        engine.request.assert_called_once()
+        engine.unload.assert_called_once()
+        recognize.assert_called_once()
+
+    def test_saved_recordings_and_series_are_listed_separately(self):
+        jobs = self.settings.work / 'jobs'
+        recording_id, film_id, series_id = ('a' * 24, 'b' * 24, 'c' * 24)
+        write_json(jobs / recording_id / 'job.json', self.job.meta)
+        write_json(jobs / film_id / 'job.json',
+                   {**self.job.meta, 'options': {**self.job.meta['options'], 'recording_type': 'film'}})
+        write_json(jobs / series_id / 'job.json', {**self.job.meta, 'series_target': 50})
+        self.assertEqual({recording_id, film_id}, {identifier for _, identifier in list_jobs(self.settings)})
+        self.assertEqual([series_id], [identifier for _, identifier in list_jobs(self.settings, series_only=True)])
+
     def test_auto_censor_tracks_a_brief_gap_and_keeps_manual_masks_when_saved(self):
         clip = pipeline.review(self.job, None, 10, 12, 'Автоцензура', 'approved')
         detector = Mock()
@@ -236,6 +299,25 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual([manual, previous], censor.load_masks(self.job, clip['id']))
         censor.save_automatic_masks(self.job, clip['id'], detected)
         self.assertEqual([manual, mask], censor.load_masks(self.job, clip['id']))
+
+    def test_auto_censor_rejects_weak_repeats_and_skips_known_webcam(self):
+        start, end = 10., 12.
+        write_json(webcam_cache(self.job, start, end), {'box': [0, 0, 300, 400]})
+        camera = censor_auto.Detection(4, .92, (.05, .06, .20, .25))
+        crosses_camera = censor_auto.Detection(4, .86, (.24, .09, .42, .29))
+        wallpaper = censor_auto.Detection(4, .37, (.47, .50, .71, .75))
+        flash = censor_auto.Detection(4, .88, (.70, .04, .92, .24))
+        frames = [[camera, crosses_camera, wallpaper, flash], [camera, crosses_camera, wallpaper]]
+        detector = Mock()
+        with patch('streamclip.censor_auto.tracking_frames', return_value=[Path('a.jpg'), Path('b.jpg')]):
+            detector.detect.side_effect = frames
+            kept, = censor_auto.detect_masks(self.settings, self.job, start, end, 'blur', Event(), self.report,
+                                             detector=detector)
+            detector.detect.side_effect = frames
+            sensitive = censor_auto.detect_masks(self.settings, self.job, start, end, 'blur', Event(), self.report,
+                                                 detector=detector, sensitivity='sensitive')
+        self.assertEqual(.24, kept['sections'][0]['positions'][0][1])
+        self.assertEqual([.24, .47, .70], sorted(mask['sections'][0]['positions'][0][1] for mask in sensitive))
 
     def test_manual_censor_holds_a_fixed_area_and_avoids_drift_on_a_plain_first_frame(self):
         from PIL import Image
@@ -691,6 +773,112 @@ class MediaIntegrationTests(unittest.TestCase):
 
             self.assertEqual(2, len(set(rendered)))
             self.assertFalse(censor.load_masks(job, row['id']))
+
+    def test_many_censor_masks_preserve_timing_and_allow_a_banner(self):
+        from PIL import Image, ImageDraw, ImageStat
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            still = root / 'checker.png'
+            picture = Image.new('RGB', (320, 180), (35, 75, 165))
+            draw = ImageDraw.Draw(picture)
+            for x0, x1, y0, y1 in [(16, 144, 36, 72), (176, 272, 104, 148)]:
+                for y in range(y0, y1, 4):
+                    for x in range(x0, x1, 4):
+                        draw.rectangle((x, y, x + 3, y + 3), fill='white' if (x + y) % 8 else 'black')
+            picture.save(still)
+            source = root / 'checker.mp4'
+            command('ffmpeg', '-v', 'error', '-loop', '1', '-i', still, '-t', '3',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', source)
+            job = pipeline.prepare_job(settings, source, options(visual_analysis=True))
+            row = pipeline.review(job, None, 0, 3, 'Несколько масок', 'approved')
+            logo = root / 'logo.png'
+            Image.new('RGB', (100, 16), 'red').save(logo)
+            banner.save_banner(job, logo)
+
+            def mask(identifier, effect, rectangle):
+                return {'id': identifier, 'start': .5, 'end': 2.3, 'effect': effect,
+                        'sections': [censor.fixed_section(.5, rectangle)]}
+
+            moving = mask('moving', 'blur', (.05, .18, .25, .42))
+            moving['sections'][0]['positions'].append([1.5, .25, .18])
+            masks = [moving, mask('pixel', 'pixel', (.59, .58, .85, .84))]
+            masks.extend(mask(str(i), 'blur', (i * .06, .02, i * .06 + .05, .10)) for i in range(6))
+            write_json(censor.mask_file(job, row['id']), masks)
+            progress = Mock()
+            preview = pipeline.preview(settings, job, 0, 3, 'wide', 'fit', False, 'cpu', Event(),
+                                       candidate_id=row['id'], on_render=progress)
+            self.assertEqual((0., 'Собираю видео с цензурой…'), progress.call_args_list[0].args)
+            self.assertEqual((1., 'Видео готово.'), progress.call_args.args)
+
+            def snapshot(time):
+                output = root / 'snapshot.png'
+                command('ffmpeg', '-v', 'error', '-y', '-ss', time, '-i', preview, '-frames:v', '1', output)
+                with Image.open(output) as frame:
+                    return frame.resize((320, 180)).convert('RGB')
+
+            before, during, after = (snapshot(time) for time in (.3, 1.4, 2.6))
+            for box in ((91, 43, 119, 65), (207, 113, 244, 134)):
+                contrasts = [ImageStat.Stat(frame.crop(box).convert('L')).stddev[0]
+                             for frame in (before, during, after)]
+                self.assertLess(contrasts[1], min(contrasts[0], contrasts[2]) / 2)
+            self.assertGreater(during.getpixel((160, 90))[0], 220)
+            self.assertLess(sum(abs(a - b) for a, b in zip(before.getpixel((300, 90)), during.getpixel((300, 90)))), 10)
+
+    def test_automatic_censor_stops_at_webcam_edges_and_manual_mask_can_cover_camera(self):
+        from PIL import Image, ImageDraw, ImageStat
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            checker = Image.new('RGB', (320, 180), 'black')
+            draw = ImageDraw.Draw(checker)
+            for x in range(0, 320, 8):
+                for y in range(x % 16, 180, 16):
+                    draw.rectangle((x, y, x + 7, y + 7), fill='white')
+            still = root / 'checker.png'
+            checker.save(still)
+            source = root / 'checker.mp4'
+            command('ffmpeg', '-v', 'error', '-loop', '1', '-i', still, '-t', '1',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', source)
+            job = pipeline.prepare_job(settings, source, options(visual_analysis=True))
+            row = pipeline.review(job, None, 0, 1, 'Стрим', 'approved')
+            automatic = {'id': 'auto', 'origin': 'auto', 'start': 0., 'end': 1., 'effect': 'blur',
+                         'sections': [censor.fixed_section(0., (.10, .20, .75, .58))]}
+            masks_path = censor.mask_file(job, row['id'])
+            write_json(masks_path, [automatic])
+            unprotected = pipeline.preview(settings, job, 0., 1., 'wide', 'fit', False, 'cpu', Event(),
+                                           candidate_id=row['id'])
+
+            write_json(webcam_cache(job, 0., 1.), {'box': [0, 100, 450, 650]})
+            protected = pipeline.preview(settings, job, 0., 1., 'wide', 'fit', False, 'cpu', Event(),
+                                         candidate_id=row['id'])
+            self.assertNotEqual(protected, unprotected)
+            self.assertEqual([automatic], read_json(masks_path))
+            manual = {'id': 'manual', 'start': 0., 'end': 1., 'effect': 'blur',
+                      'sections': [censor.fixed_section(0., (.12, .25, .24, .50))]}
+            write_json(masks_path, [automatic, manual])
+            exported, = pipeline.export(settings, job, 'wide', 'fit', False, 'cpu', Event(), Mock(),
+                                        candidate_id=row['id'])
+
+            def contrast(video, rectangle):
+                output = root / 'snapshot.png'
+                command('ffmpeg', '-v', 'error', '-y', '-ss', .25, '-i', video, '-frames:v', '1', output)
+                with Image.open(output) as frame:
+                    sample = frame.resize((320, 180)).convert('L').crop(rectangle)
+                    return ImageStat.Stat(sample).stddev[0]
+
+            within_camera = (90, 55, 135, 85)
+            within_manual_mask = (45, 52, 71, 82)
+            within_game = (157, 55, 218, 85)
+            self.assertLess(contrast(unprotected, within_camera), 40)
+            self.assertGreater(contrast(protected, within_camera), 80)
+            self.assertGreater(contrast(exported, within_camera), 80)
+            self.assertGreater(contrast(protected, within_manual_mask), 80)
+            self.assertLess(contrast(exported, within_manual_mask), 40)
+            self.assertLess(contrast(protected, within_game), 40)
+            self.assertLess(contrast(exported, within_game), 40)
 
     def test_tight_edit_uses_same_cuts_for_preview_and_export(self):
         with tempfile.TemporaryDirectory() as temp:

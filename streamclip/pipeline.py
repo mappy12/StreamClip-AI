@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 from uuid import uuid4
 
+from . import series
 from .banner import load_banner
 from .censor import load_masks, mask_warnings, replace_automatic_masks
 from .media import (SubtitleAppearance, check_stop, concatenate, detect_encoder, probe,
@@ -15,13 +16,14 @@ from .storage import (Job, check_source, file_lock, key, local_source, read_json
                       source_signature, write_json)
 from .transcribe import transcribe
 from .vision import VISION_VERSION, rank_visual
-from .webcam import VERSION as WEBCAM_VERSION, locate_webcam
+from .webcam import VERSION as WEBCAM_VERSION, cached_webcam, locate_webcam
 
 
 LOG = logging.getLogger(__name__)
 ASR_VERSION = 1
 RENDER_VERSION = 1
 PREVIEW_VERSION = 2
+CENSOR_RENDER_VERSION = 2
 FORMATS = {'shorts': (1080, 1920), 'wide': (1920, 1080)}
 VERTICAL_LAYOUTS = ('blur', 'focus', 'webcam')
 LAYOUTS = ('fit', 'crop', *VERTICAL_LAYOUTS)
@@ -36,16 +38,18 @@ def transcript_id(settings, signature, options):
     return key(identity)
 
 
-def prepare_job(settings, source, options):
-    path = local_source(source, settings)
+def prepare_job(settings, source, options, *, series_target=None):
+    path = local_source(source, settings, for_subtitles=series_target is not None)
     signature = source_signature(path)
     metadata = probe(path)
     check_source(signature)
+    if series_target is not None:
+        series.target_part_count(metadata.duration, series_target)
     if options.audio_track >= len(metadata.audio):
         if metadata.audio:
             audio = ', '.join(f'{i}: {desc}' for i, desc in enumerate(metadata.audio))
             raise AppError(f'Аудиодорожка {options.audio_track} недоступна. Дорожки: {audio}.')
-        if not options.visual_analysis:
+        if not options.visual_analysis and series_target is None:
             raise AppError('В записи нет звуковой дорожки. Выберите режим «Речь и картинка».')
     asr = transcript_id(settings, signature, options)
     params = asdict(options)
@@ -63,14 +67,19 @@ def prepare_job(settings, source, options):
         identity.extend((VISION_MODEL, VISION_VERSION))
         if fast_vision:
             identity.append('fast')
+    if series_target is not None:
+        identity.extend(('series', series.VERSION, series_target))
     identifier = key(identity)
     directory = settings.work / 'jobs' / identifier
     with file_lock(directory / '.lock'):
         meta_path = directory / 'job.json'
         if not meta_path.exists():
-            write_json(meta_path, {'source': signature, 'duration': metadata.duration, 'audio': metadata.audio,
-                                   'video_index': metadata.video_index, 'options': asdict(options),
-                                   'chunk_seconds': settings.chunk_seconds, 'transcript_id': asr})
+            meta = {'source': signature, 'duration': metadata.duration, 'audio': metadata.audio,
+                    'video_index': metadata.video_index, 'options': asdict(options),
+                    'chunk_seconds': settings.chunk_seconds, 'transcript_id': asr}
+            if series_target is not None:
+                meta['series_target'] = series_target
+            write_json(meta_path, meta)
         return Job(directory, read_json(meta_path))
 
 
@@ -129,10 +138,13 @@ def continue_job(settings, job, stop, report, *, transcript_only=False, ollama=N
             report(1.0, state['message'])
             return job.candidates()
         options = AnalysisOptions(**job.meta['options'])
-        use_vision = options.visual_analysis and not transcript_only
+        series_target = job.meta.get('series_target')
+        use_vision = options.visual_analysis and not transcript_only and series_target is None
         stages = ({'transcription': (0, 0.50), 'ranking': (0.50, 0.20), 'vision': (0.70, 0.20),
                    'vision_review': (0.90, 0.09)}
                   if use_vision else {'transcription': (0, 0.70), 'ranking': (0.70, 0.29)})
+        if series_target is not None:
+            stages['series'] = (.70, .29)
 
         def notify(phase, done, total, message):
             job.progress(phase, done, total, message)
@@ -153,21 +165,25 @@ def continue_job(settings, job, stop, report, *, transcript_only=False, ollama=N
                 job.progress('transcript_ready', 1, 1, message)
                 report(1.0, message)
                 return job.candidates()
-            rows = rank(job, transcript, options, engine, stop, notify)
-            if use_vision:
-                visual = rank_visual(job, options, engine, vision_digest, stop, notify)
-                rows = distinct_clips([*rows, *visual], options.limit)
+            if series_target is not None:
+                rows, message = series.build_series(job, transcript, series_target, engine, stop, notify)
+            else:
+                rows = rank(job, transcript, options, engine, stop, notify)
+                if use_vision:
+                    visual = rank_visual(job, options, engine, vision_digest, stop, notify)
+                    rows = distinct_clips([*rows, *visual], options.limit)
+                message = f'Анализ завершён. Кандидатов: {len(rows)}.'
+                if use_vision:
+                    message += f' По кадрам: {sum(row.get("origin") == "video" for row in rows)}.'
+                if not rows:
+                    message += ' Можно добавить отрезок вручную.'
             check_stop(stop)
+            check_source(job.meta['source'])
             previous = job.candidates()
             by_id = {row['id']: row for row in previous}
             rows = [by_id.get(row['id'], row) for row in rows]
             rows.extend(row for row in previous if row['id'].startswith('manual-'))
             write_json(job.candidates_path, rows)
-            message = f'Анализ завершён. Кандидатов: {len(rows)}.'
-            if use_vision:
-                message += f' По кадрам: {sum(row.get("origin") == "video" for row in rows)}.'
-            if not rows:
-                message += ' Можно добавить отрезок вручную.'
             job.progress('complete', 1, 1, message)
             LOG.info('Задача %s завершена, кандидатов: %s', job.id, len(rows))
             report(1.0, message)
@@ -270,9 +286,17 @@ def edited_duration(start, end, ranges):
     return sum(right - left for left, right in ranges) if ranges else end - start
 
 
+def protected_camera(job, masks, start, end, webcam_box):
+    if any(mask.get('origin') == 'auto' and mask['start'] < end and mask['end'] > start for mask in masks):
+        return webcam_box or cached_webcam(job, start, end)
+    return None
+
+
 def render_clip(settings, job, output, start, end, format_name, layout, words, subtitles, encoder,
-                *, thumbnail=False, stop=None, focus=50, webcam_box=None, appearance=None, ranges=(), masks=(), banner=None):
-    if format_name == 'shorts' and edited_duration(start, end, ranges) > 180.001:
+                *, thumbnail=False, stop=None, focus=50, webcam_box=None, appearance=None, ranges=(), masks=(),
+                banner=None, on_render=None, protected_webcam=None):
+    duration = edited_duration(start, end, ranges)
+    if format_name == 'shorts' and duration > 180.001:
         raise AppError('Для Shorts укажите длительность до 180 секунд.')
     check_source(job.meta['source'])
     w, h = FORMATS[format_name]
@@ -280,14 +304,23 @@ def render_clip(settings, job, output, start, end, format_name, layout, words, s
     if not output.exists():
         appearance = appearance or SubtitleAppearance(settings.font)
         track = None if job.meta.get('audio') == [] else job.meta['options']['audio_track']
+        done = 0.
+        message = 'Собираю видео с цензурой…' if masks else 'Собираю видео…'
+        if on_render is not None:
+            on_render(0., message)
 
-        def render_range(target, left, right, codec):
+        def render_range(target, left, right, codec, *, track_progress=True):
+            def report_part(fraction):
+                on_render(.98 * (done + (right - left) * fraction) / duration, message)
+
             return render(job.source, target, start=left, end=right, video_index=job.meta['video_index'],
                           audio_track=track, dimensions=dimensions, layout=layout,
                           words=words, subtitles=subtitles, font=appearance.font, encoder=codec,
                           subtitle_style=appearance.style, subtitle_size=appearance.size, subtitle_mode=appearance.mode,
                           signature=job.meta['source'], preview=thumbnail, stop=stop, focus=focus, webcam_box=webcam_box,
-                          masks=masks, subtitle_offset_ms=appearance.offset_ms, banner=banner.path if banner else None)
+                          masks=masks, subtitle_offset_ms=appearance.offset_ms, banner=banner.path if banner else None,
+                          on_render=report_part if on_render is not None and track_progress else None,
+                          protected_webcam=protected_webcam)
 
         codec = encoder
         if ranges:
@@ -302,9 +335,14 @@ def render_clip(settings, job, output, start, end, format_name, layout, words, s
                         # Keep all parts on the same encoder for stream-copy concatenation.
                         codec = result
                         for previous, (first, last) in zip(parts, ranges[:index]):
-                            render_range(previous, first, last, codec)
+                            render_range(previous, first, last, codec, track_progress=False)
                     parts.append(part)
+                    done += right - left
+                    if on_render is not None:
+                        on_render(.98 * done / duration, message)
                 joined = directory / 'joined.mp4'
+                if on_render is not None:
+                    on_render(.98, 'Соединяю отрезки…')
                 concatenate(parts, joined, stop)
                 check_source(job.meta['source'])
                 joined.replace(output)
@@ -312,11 +350,13 @@ def render_clip(settings, job, output, start, end, format_name, layout, words, s
             codec = render_range(output, start, end, codec)
         LOG.info('Готов клип %s (%s)', output.name, codec)
     check_source(job.meta['source'])
+    if on_render is not None:
+        on_render(1., 'Видео готово.')
     return output
 
 
 def preview(settings, job, start, end, format_name, layout, subtitles, encoder, stop, *, candidate_id=None, focus=None,
-            on_webcam=None, appearance=None, edit_mode=None, on_edit=None, draft_masks=None):
+            on_webcam=None, appearance=None, edit_mode=None, on_edit=None, draft_masks=None, on_render=None):
     appearance = appearance if subtitles and appearance is not None else SubtitleAppearance(settings.font)
     with file_lock(job.directory / '.lock'):
         check_stop(stop)
@@ -344,18 +384,24 @@ def preview(settings, job, start, end, format_name, layout, subtitles, encoder, 
                 on_webcam(webcam_box is not None)
             if webcam_box is None:
                 layout = 'blur'
+        protected_webcam = protected_camera(job, masks, start, end, webcam_box)
         name = key([PREVIEW_VERSION, RENDER_VERSION, job.id, start, end, format_name, layout,
                     subtitles, appearance.font, encoder, *([focus] if layout == 'focus' else []), *webcam_params,
                     *appearance.cache_options, *(['cuts', ranges] if ranges else []),
-                    *(['masks', key(masks)] if masks else []), *(['banner', banner.digest] if banner else [])])
+                    *(['masks', CENSOR_RENDER_VERSION, key(masks)] if masks else []),
+                    *(['protected-webcam', protected_webcam] if protected_webcam else []),
+                    *(['banner', banner.digest] if banner else [])])
         output = settings.previews / f'{name}.mp4'
         if output.is_file():
             check_source(job.meta['source'])
+            if on_render is not None:
+                on_render(1., 'Видео готово.')
             return output
         words = transcript_words(job, subtitles)
         return render_clip(settings, job, output, start, end, format_name,
                            layout, words, subtitles, detect_encoder(encoder), thumbnail=True, stop=stop, focus=focus,
-                           webcam_box=webcam_box, appearance=appearance, ranges=ranges, masks=masks, banner=banner)
+                           webcam_box=webcam_box, appearance=appearance, ranges=ranges, masks=masks, banner=banner,
+                           on_render=on_render, protected_webcam=protected_webcam)
 
 
 def export(settings, job, mode, layout, subtitles, encoder, stop, report, *, appearance=None, candidate_id=None):
@@ -415,14 +461,23 @@ def export(settings, job, mode, layout, subtitles, encoder, stop, report, *, app
                     without_webcam += 1
             if not enabled:
                 clip_appearance = default
+            protected_webcam = protected_camera(job, masks, start, end, webcam_box)
             suffix = key([RENDER_VERSION, row['id'], start, end, clip_layout, enabled, clip_appearance.font, encoder,
                           *([focus] if layout == 'focus' else []), *webcam_params, *clip_appearance.cache_options,
-                          *(['cuts', ranges] if ranges else []), *(['masks', key(masks)] if masks else []),
+                          *(['cuts', ranges] if ranges else []),
+                          *(['masks', CENSOR_RENDER_VERSION, key(masks)] if masks else []),
+                          *(['protected-webcam', protected_webcam] if protected_webcam else []),
                           *(['banner', banner.digest] if banner else [])])[:10]
             output = directory / f'{safe_title(row["title"])}-{format_name}-{suffix}.mp4'
+
+            def report_clip(fraction, message):
+                report(progress + (1 - planning_weight) * fraction / total,
+                       f'Клип {index + 1} из {len(approved)}. {message}')
+
             outputs.append(render_clip(settings, job, output, start, end, format_name, clip_layout, words if enabled else [],
                                        enabled, chosen_encoder, stop=stop, focus=focus, webcam_box=webcam_box,
-                                       appearance=clip_appearance, ranges=ranges, masks=masks, banner=banner))
+                                       appearance=clip_appearance, ranges=ranges, masks=masks, banner=banner,
+                                       on_render=report_clip, protected_webcam=protected_webcam))
         if mode == 'compilation':
             report(planning_weight + (1 - planning_weight) * len(approved) / total, 'Собираю горизонтальную подборку.')
             name = key([RENDER_VERSION, [path.name for path in outputs]])[:10]

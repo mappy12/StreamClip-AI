@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import hashlib
 import math
 from pathlib import Path
+from statistics import median
 import tempfile
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from .censor import EFFECTS, TRACK_RATE, tracking_frames
 from .media import check_stop
 from .settings import AppError
 from .storage import check_source, file_lock
+from .webcam import cached_webcam
 
 
 MODEL_PATH = Path('.tools/censor/320n.onnx')
@@ -18,6 +20,8 @@ MODEL_SIZE = 320
 EXPOSED_CLASSES = frozenset({2, 3, 4, 6, 14})
 SCAN_THRESHOLD = .26
 SINGLE_FRAME_THRESHOLD = .60
+CONFIRMED_THRESHOLD = .50
+SENSITIVITIES = [('Меньше ложных срабатываний', 'confirmed'), ('Больше находок', 'sensitive')]
 MAX_GAP = 3 / TRACK_RATE
 SETUP_MESSAGE = 'Для автоцензуры один раз запустите «Setup automatic censorship.cmd».'
 
@@ -141,18 +145,25 @@ def track_mask(track, start, end, effect):
     first = max(start, track[0][0] - 1 / TRACK_RATE)
     last = min(end, track[-1][0] + 2 / TRACK_RATE)
     return {'id': uuid4().hex[:12], 'origin': 'auto', 'start': first, 'end': last, 'effect': effect,
+            'confidence': round(median(item.score for _, item in track), 2),
             'sections': [{'start': first, 'size': [round(width, 6), round(height, 6)], 'positions': positions,
                           'uncertain': None}]}
 
 
-def detect_masks(settings, job, start, end, effect, stop, report, *, detector=None):
+def detect_masks(settings, job, start, end, effect, stop, report, *, sensitivity='confirmed', detector=None):
     if effect not in EFFECTS:
         raise AppError('Выберите размытие или пикселизацию.')
+    if sensitivity not in dict(SENSITIVITIES).values():
+        raise AppError('Выберите чувствительность автоцензуры.')
+    confirmed = sensitivity == 'confirmed'
     check_stop(stop)
     if detector is None:
         detector = NudeDetector(settings.root)
     with file_lock(job.directory / '.lock'):
         check_source(job.meta['source'])
+        camera = cached_webcam(job, start, end)
+        if camera:
+            x0, y0, x1, y1 = (value / 1000 for value in camera)
         with tempfile.TemporaryDirectory(prefix='censor-auto-', dir=job.directory) as scratch:
             report(.05, 'Читаю кадры клипа…')
             paths = tracking_frames(job, start, end, Path(scratch), stop)
@@ -165,10 +176,17 @@ def detect_masks(settings, job, start, end, effect, stop, report, *, detector=No
                         break
                     if index % TRACK_RATE == 0:
                         report(.15 + .8 * index / len(paths), 'Ищу области для цензуры…')
-                    yield time, detector.detect(path)
+                    detections = detector.detect(path)
+                    if camera:
+                        detections = [item for item in detections
+                                      if not (x0 <= item.box[0] and y0 <= item.box[1]
+                                              and item.box[2] <= x1 and item.box[3] <= y1)]
+                    if confirmed:
+                        detections = [item for item in detections if item.score >= CONFIRMED_THRESHOLD]
+                    yield time, detections
 
             masks = [track_mask(track, start, end, effect) for track in associate_frames(scan())
-                     if len(track) >= 2 or track[0][1].score >= SINGLE_FRAME_THRESHOLD]
+                     if len(track) >= 2 or (not confirmed and track[0][1].score >= SINGLE_FRAME_THRESHOLD)]
         check_stop(stop)
         check_source(job.meta['source'])
     return sorted(masks, key=lambda mask: (mask['start'], mask['end']))

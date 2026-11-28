@@ -39,6 +39,8 @@ class Settings:
     font: str
     visual_analysis: bool = False
     low_vram: bool = False
+    series_port: int = 7861
+    series_ollama_port: int = 11435
 
     @property
     def work(self):
@@ -58,13 +60,13 @@ def load_settings(path=ROOT / 'config.toml'):
         with path.open('rb') as file:
             data = tomllib.load(file)
         settings = Settings(ROOT, **data)
-        integers = (settings.chunk_seconds, settings.port, settings.ollama_port, settings.ollama_timeout)
-        if not (all(type(value) is int for value in integers)
-                and 30 <= settings.chunk_seconds <= 900 and 1 <= settings.port <= 65535
-                and 1 <= settings.ollama_port <= 65535 and settings.ollama_port != settings.port
-                and 5 <= settings.ollama_timeout <= 3600
+        ports = (settings.port, settings.ollama_port, settings.series_port, settings.series_ollama_port)
+        if not (all(type(value) is int and 1 <= value <= 65535 for value in ports)
+                and settings.ollama_port != settings.port
+                and type(settings.chunk_seconds) is int and 30 <= settings.chunk_seconds <= 900
+                and type(settings.ollama_timeout) is int and 5 <= settings.ollama_timeout <= 3600
                 and isinstance(settings.font, str) and re.fullmatch(r'[\w .-]{1,48}', settings.font)):
-            raise ValueError('проверьте chunk_seconds, port, ollama_port, ollama_timeout и font')
+            raise ValueError('проверьте порты, chunk_seconds, ollama_timeout и font')
         AnalysisOptions.from_settings(settings)
         if settings.encoder not in ('auto', 'cpu') or settings.layout not in ('fit', 'crop'):
             raise ValueError('проверьте encoder и layout')

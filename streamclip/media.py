@@ -1,4 +1,6 @@
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
+from io import BytesIO
 import json
 import logging
 import math
@@ -59,7 +61,7 @@ def check_stop(stop):
         raise Stopped('Остановлено. Сохранённые этапы будут использованы при возобновлении.')
 
 
-def command(tool, *args, cwd=None, stop=None):
+def command(tool, *args, cwd=None, stop=None, on_wait=None):
     binary = shutil.which(tool)
     if not binary:
         raise AppError(f'{tool} не найден в PATH. См. инструкцию установки.')
@@ -75,7 +77,8 @@ def command(tool, *args, cwd=None, stop=None):
                     stdout, stderr = process.communicate(timeout=0.25)
                     break
                 except subprocess.TimeoutExpired:
-                    continue
+                    if on_wait is not None:
+                        on_wait()
         except BaseException:
             if process.poll() is None:
                 process.kill()
@@ -296,57 +299,139 @@ def tracked_coordinate(points, axis, origin):
     return interval(0, len(points) - 1)
 
 
-def censor_filters(masks, start, end):
-    from bisect import bisect_left, bisect_right
-
-    filters = []
+def censor_sections(masks, start, end):
     for mask in masks:
         sections = mask['sections']
         for index, section in enumerate(sections):
             until = sections[index + 1]['start'] if index + 1 < len(sections) else mask['end']
             left, right = max(start, section['start']), min(end, until)
-            if left >= right:
-                continue
-            points = section['positions']
-            first = max(0, bisect_right(points, left, key=lambda p: p[0]) - 1)
-            last = bisect_left(points, right, lo=first, key=lambda p: p[0]) + 1
-            points = points[first:last]
-            x, y = (tracked_coordinate(points, axis, start) for axis in (1, 2))
-            w, h = section['size']
-            pad_x, pad_y = w * .12, h * .12
-            w, h = min(1, w + 2 * pad_x), min(1, h + 2 * pad_y)
+            if left < right:
+                yield mask['effect'], left, right, section, mask.get('origin') == 'auto'
 
-            def coord(dim, value, pad, size):
-                return f'trunc({dim}*clip(({value})-{pad:.6f},0,{1 - size:.6f})/2)*2'
 
-            name = f'censor{len(filters)}'
-            active = f'gte(t,{left - start:.6f})*lt(t,{right - start:.6f})'
-            effect = 'gblur=sigma=35:steps=3' if mask['effect'] == 'blur' else 'pixelize=w=24:h=24'
-            filters.append(f'split=2[{name}base][{name}area];[{name}area]'
-                           f'crop=w=trunc(iw*{w:.6f}/2)*2:h=trunc(ih*{h:.6f}/2)*2:'
-                           f"x='{coord('iw', x, pad_x, w)}':y='{coord('ih', y, pad_y, h)}',"
-                           f"{effect}:enable='{active}'[{name}patch];[{name}base][{name}patch]"
-                           f"overlay=x='{coord('main_w', x, pad_x, w)}':y='{coord('main_h', y, pad_y, h)}':"
-                           f"enable='{active}'")
+def padded_mask_size(section):
+    w, h = section['size']
+    pad_x, pad_y = w * .12, h * .12
+    return min(1, w + 2 * pad_x), min(1, h + 2 * pad_y), pad_x, pad_y
+
+
+def censor_effect(effect):
+    return 'gblur=sigma=35:steps=3' if effect == 'blur' else 'pixelize=w=24:h=24'
+
+
+def censor_filters(sections, start):
+    filters = []
+    for effect, left, right, section, _ in sections:
+        points = section['positions']
+        first = max(0, bisect_right(points, left, key=lambda p: p[0]) - 1)
+        last = bisect_left(points, right, lo=first, key=lambda p: p[0]) + 1
+        points = points[first:last]
+        x, y = (tracked_coordinate(points, axis, start) for axis in (1, 2))
+        w, h, pad_x, pad_y = padded_mask_size(section)
+
+        def coord(dim, value, pad, size):
+            return f'trunc({dim}*clip(({value})-{pad:.6f},0,{1 - size:.6f})/2)*2'
+
+        name = f'censor{len(filters)}'
+        active = f'gte(t,{left - start:.6f})*lt(t,{right - start:.6f})'
+        filters.append(f'split=2[{name}base][{name}area];[{name}area]'
+                       f'crop=w=trunc(iw*{w:.6f}/2)*2:h=trunc(ih*{h:.6f}/2)*2:'
+                       f"x='{coord('iw', x, pad_x, w)}':y='{coord('ih', y, pad_y, h)}',"
+                       f"{censor_effect(effect)}:enable='{active}'[{name}patch];[{name}base][{name}patch]"
+                       f"overlay=x='{coord('main_w', x, pad_x, w)}':y='{coord('main_h', y, pad_y, h)}':"
+                       f"enable='{active}'")
     return filters
+
+
+def mask_frame_bounds(section, time, width, height):
+    points = section['positions']
+    following = bisect_right(points, time, key=lambda p: p[0])
+    t0, x, y = points[max(0, following - 1)]
+    if 0 < following < len(points):
+        t1, x1, y1 = points[following]
+        weight = (time - t0) / (t1 - t0)
+        x, y = x + (x1 - x) * weight, y + (y1 - y) * weight
+    w, h, pad_x, pad_y = padded_mask_size(section)
+    x, y = min(1 - w, max(0, x - pad_x)), min(1 - h, max(0, y - pad_y))
+    return raster_bounds((x, y, x + w, y + h), width, height)
+
+
+def raster_bounds(rectangle, width, height):
+    left, top, right, bottom = rectangle
+    # Round outward so scaling the mask cannot uncover its edges.
+    return (math.floor(left * width), math.floor(top * height),
+            math.ceil(right * width) - 1, math.ceil(bottom * height) - 1)
+
+
+def write_mask_track(path, sections, start, end, fps, stop, protected_webcam):
+    from PIL import Image, ImageDraw
+
+    width, height = 192, 108
+    blank = Image.new('L', (width, height))
+    encoded_blank = BytesIO()
+    blank.save(encoded_blank, format='PNG', compress_level=1)
+    pending = iter(sorted(sections, key=lambda entry: entry[1]))
+    following = next(pending, None)
+    active = []
+    camera = None
+    if protected_webcam:
+        camera = raster_bounds([value / 1000 for value in protected_webcam], width, height)
+    with path.open('wb') as stream:
+        for frame in range(math.ceil(round((end - start) * fps, 6))):
+            if frame % fps == 0:
+                check_stop(stop)
+            time = round(start + frame / fps, 6)
+            while following is not None and following[1] <= time:
+                active.append(following)
+                following = next(pending, None)
+            active = [entry for entry in active if time < entry[2]]
+            if not active:
+                stream.write(encoded_blank.getbuffer())
+                continue
+            image = blank.copy()
+            draw = ImageDraw.Draw(image)
+            for _, _, _, section, automatic in active:
+                if not camera or automatic:
+                    draw.rectangle(mask_frame_bounds(section, time, width, height), fill=255)
+            if camera:
+                draw.rectangle(camera, fill=0)
+                for _, _, _, section, automatic in active:
+                    if not automatic:
+                        draw.rectangle(mask_frame_bounds(section, time, width, height), fill=255)
+            image.save(stream, format='PNG', compress_level=1)
+
+
+def read_encode_progress(path, duration):
+    try:
+        with path.open('rb') as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 4096))
+            statuses = re.findall(rb'(?:^|\n)out_time_us=(\d+)\r?\n', stream.read())
+    except (FileNotFoundError, PermissionError):
+        return 0.0
+    return min(1.0, int(statuses[-1]) / 1_000_000 / duration) if statuses else 0.0
 
 
 def render(path, output, *, start, end, video_index, audio_track, dimensions, layout,
            words, subtitles, font, encoder, signature, preview=False, stop=None,
            subtitle_style='outline', subtitle_mode='phrases', subtitle_size=100, focus=50, webcam_box=None,
-           masks=(), subtitle_offset_ms=0, banner=None):
+           masks=(), subtitle_offset_ms=0, banner=None, on_render=None, protected_webcam=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     width, height = dimensions
     filters = []
-    masking = censor_filters(masks, start, end)
+    fps = 20 if preview else 30
+    sections = list(censor_sections(masks, start, end)) if layout != 'original' else []
+    grouped_masks = len(sections) > 6 or (protected_webcam and any(entry[4] for entry in sections))
+    masking = [] if grouped_masks else censor_filters(sections, start)
     if layout == 'original':
         if width % 2 or height % 2:
             width += width % 2
             height += height % 2
             filters.append('pad=ceil(iw/2)*2:ceil(ih/2)*2')
     else:
-        filters.extend(['fps=20' if preview else 'fps=30', "scale='max(2,trunc(iw*sar/2)*2)':ih", 'setsar=1'])
-        filters.extend(masking)
+        normalization = [f'fps={fps}', "scale='max(2,trunc(iw*sar/2)*2)':ih", 'setsar=1']
+        if not grouped_masks:
+            filters.extend(normalization)
+            filters.extend(masking)
         if layout == 'webcam':
             filters.append(webcam_layout(width, height, webcam_box))
         elif layout in ('blur', 'focus'):
@@ -370,34 +455,78 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
         args = ['-nostdin', '-hide_banner', '-v', 'error', '-y', '-ss', f'{start:.3f}',
                 *source_args(path)]
         video_stream = f'0:{video_index}'
+        graph = []
+        input_index = 1
+        if grouped_masks:
+            # Keep the size of the filter graph independent of the number of moving masks.
+            graph.append(f'[{video_stream}]{",".join(normalization)}[normalized]')
+            video_stream = 'normalized'
+            args.extend(['-filter_complex_threads', '2'])
+            for effect in ('pixel', 'blur'):
+                group = [entry for entry in sections if entry[0] == effect]
+                if not group:
+                    continue
+                track = cwd / f'mask-{effect}.png'
+                write_mask_track(track, group, start, end, fps, stop, protected_webcam)
+                args.extend(['-protocol_whitelist', 'file', '-f', 'image2pipe', '-framerate', fps,
+                             '-c:v', 'png', '-i', track])
+                graph.extend([
+                    f'[{video_stream}]split=3[{effect}base][{effect}source][{effect}ref]',
+                    f'[{input_index}:v][{effect}ref]scale=w=rw:h=rh:flags=neighbor,format=gray[{effect}alpha]',
+                    f'[{effect}source]{censor_effect(effect)}[{effect}ed]',
+                    f'[{effect}ed][{effect}alpha]alphamerge[{effect}patch]',
+                    f'[{effect}base][{effect}patch]overlay=0:0[{effect}masked]',
+                ])
+                video_stream = f'{effect}masked'
+                input_index += 1
         if banner is not None:
             vertical = height > width
             banner_width = max(2, round(width * (.64 if vertical else .33)))
             banner_height = max(2, round(height * (.12 if vertical else .14)))
-            graph = (f'[{video_stream}]{",".join(filters) or "null"}[framed];'
-                     f'[1:v]scale={banner_width}:{banner_height}:force_original_aspect_ratio=decrease,format=rgba[badge];'
-                     '[framed][badge]overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:repeatlast=1[branded]')
-            (cwd / 'video-filter.txt').write_text(graph, encoding='ascii')
-            args.extend(['-protocol_whitelist', 'file', '-f', 'image2', '-pattern_type', 'none', '-i', banner,
-                         '-/filter_complex', 'video-filter.txt'])
+            graph.extend([
+                f'[{video_stream}]{",".join(filters) or "null"}[framed]',
+                f'[{input_index}:v]scale={banner_width}:{banner_height}:force_original_aspect_ratio=decrease,format=rgba[badge]',
+                '[framed][badge]overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:repeatlast=1[branded]',
+            ])
+            args.extend(['-protocol_whitelist', 'file', '-f', 'image2', '-pattern_type', 'none', '-i', banner])
             video_stream = '[branded]'
+        elif grouped_masks:
+            graph.append(f'[{video_stream}]{",".join(filters)}[framed]')
+            video_stream = '[framed]'
+        if graph:
+            (cwd / 'video-filter.txt').write_text(';'.join(graph), encoding='ascii')
+            args.extend(['-/filter_complex', 'video-filter.txt'])
         args.extend(['-t', f'{end - start:.3f}', '-map', video_stream, '-map_metadata', '-1', '-map_chapters', '-1',
                      '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', '60',
                      '-video_track_timescale', '90000', '-movflags', '+faststart'])
-        if banner is None and masking:
+        if not graph and masking:
             (cwd / 'video-filter.txt').write_text(','.join(filters), encoding='ascii')
             args.extend(['-/filter:v', 'video-filter.txt'])
-        elif banner is None and filters:
+        elif not graph and filters:
             args.extend(['-vf', ','.join(filters)])
         if layout == 'original':
             args.extend(['-fps_mode', 'passthrough', '-map', '0:a', '-c:a', 'aac', '-b:a', '192k'])
         elif audio_track is not None:
             args.extend(['-map', f'0:a:{audio_track}', '-af', 'aresample=48000:async=1:first_pts=0,apad',
                          '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '160k'])
+        progress_file = cwd / 'encode-progress.txt'
+        last_progress = 0.0
+
+        def update_progress():
+            nonlocal last_progress
+            fraction = read_encode_progress(progress_file, end - start)
+            if last_progress < fraction < 1:
+                last_progress = fraction
+                on_render(fraction)
+
+        if on_render is not None:
+            args.extend(['-stats_period', '0.5', '-progress', progress_file.name])
+        on_wait = update_progress if on_render is not None else None
         if encoder == 'h264_nvenc':
             try:
                 command('ffmpeg', *args, '-c:v', encoder, '-preset', 'p2' if preview else 'p5',
-                        '-rc', 'vbr', '-cq', '23' if preview else '20', '-b:v', '0', temp, cwd=cwd, stop=stop)
+                        '-rc', 'vbr', '-cq', '23' if preview else '20', '-b:v', '0', temp, cwd=cwd, stop=stop,
+                        on_wait=on_wait)
             except Stopped:
                 raise
             except AppError as exc:
@@ -405,7 +534,7 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
                 encoder = 'libx264'
         if encoder == 'libx264':
             command('ffmpeg', *args, '-c:v', encoder, '-preset', 'ultrafast' if preview else 'veryfast',
-                    '-crf', '25' if preview else '20', temp, cwd=cwd, stop=stop)
+                    '-crf', '25' if preview else '20', temp, cwd=cwd, stop=stop, on_wait=on_wait)
         probe(temp)
         check_stop(stop)
         check_source(signature)

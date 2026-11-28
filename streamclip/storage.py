@@ -126,6 +126,10 @@ class Job:
         return self.directory.name
 
     @property
+    def is_series(self):
+        return 'series_target' in self.meta
+
+    @property
     def source(self):
         return Path(self.meta['source']['path'])
 
@@ -162,12 +166,13 @@ def load_job(settings, identifier):
     return Job(path, read_json(path / 'job.json'))
 
 
-def list_jobs(settings):
+def list_jobs(settings, *, series_only=False):
     rows = []
     for path in (settings.work / 'jobs').glob('*/job.json'):
         try:
             job = load_job(settings, path.parent.name)
-            rows.append((path.stat().st_mtime, f'{job.source.name} · {job.id[:8]}', job.id))
+            if job.is_series == series_only:
+                rows.append((path.stat().st_mtime, f'{job.source.name} · {job.id[:8]}', job.id))
         except (OSError, KeyError, ValueError, AppError):
             LOG.warning('Пропущена повреждённая задача %s', path.parent.name)
     return [(label, identifier) for _, label, identifier in sorted(rows, reverse=True)]

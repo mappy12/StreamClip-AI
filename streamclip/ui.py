@@ -6,8 +6,9 @@ import re
 from threading import Event, Lock
 from time import monotonic, sleep
 
-from . import pipeline
-from .media import SubtitleAppearance
+from . import banner, censor, censor_auto, pipeline
+from .media import SubtitleAppearance, validate_bounds
+from .pacing import EDIT_MODES
 from .settings import AnalysisOptions, AppError, MODELS, RECORDING_TYPES, Stopped
 from .storage import list_jobs, load_job
 
@@ -15,9 +16,14 @@ from .storage import list_jobs, load_job
 LOG = logging.getLogger(__name__)
 LABELS = {'pending': 'На проверке', 'approved': 'Одобрен', 'rejected': 'Отклонён'}
 NEW = '+'
+EXPORT_ALL = '*'
 TAB_CLOSE_DELAY = 8
 ANALYSIS_MODES = [('Только речь', 'speech'), ('Речь и картинка · быстро', 'fast'),
                   ('Речь и картинка · подробно', 'detail')]
+FRAME_LAYOUTS = [('Целиком с полями', 'fit'), ('Обрезка по центру', 'crop'),
+                 ('Весь кадр на размытом фоне · Shorts', 'blur'),
+                 ('Крупный план + весь кадр · Shorts', 'focus'), ('Веб-камера сверху · Shorts', 'webcam')]
+ENCODERS = [('Авто (NVENC)', 'auto'), ('CPU', 'cpu')]
 
 
 def format_edit_time(value):
@@ -93,7 +99,7 @@ class ActiveWork:
             if self.stop is None:
                 return 'Нет активной операции.'
             self.stop.set()
-        return 'Останавливаю. Whisper и Qwen3 сохранят текущий блок, когда закончат его.'
+        return 'Останавливаю. Если идёт анализ, текущий блок будет сохранён.'
 
     def shutdown(self):
         with self.lock:
@@ -133,9 +139,8 @@ CSS = """
     max-width: 1300px !important;
     margin-inline: auto !important;
 }
-#hero { padding: 22px 0 7px; }
-#hero h1 { font-size: clamp(2.2rem, 6vw, 3.65rem); letter-spacing: -.065em; line-height: 1; }
-#hero p { font-size: 1rem; margin-top: .8em; }
+#hero { padding: 10px 0 2px; }
+#hero h1 { font-size: clamp(1.75rem, 4vw, 2.5rem); letter-spacing: -.045em; line-height: 1.1; }
 #viewer { min-height: 250px; }
 footer { display: none !important; }
 """
@@ -148,15 +153,19 @@ def build_ui(settings, *, active=None, sessions=None):
     if active is None:
         active = ActiveWork()
 
-    def subtitle_appearance_controls():
+    def subtitle_appearance_controls(default_mode):
         fonts = list(dict.fromkeys([settings.font, 'Arial', 'Segoe UI', 'Verdana', 'Tahoma', 'Trebuchet MS']))
+        mode = gr.Radio([('По одному слову', 'words'), ('Короткими фразами', 'phrases')],
+                        label='Показ', value=default_mode)
         with gr.Row():
             style = gr.Dropdown([('Белый с обводкой', 'outline'), ('Жёлтый с обводкой', 'yellow'),
                                  ('Белый на полупрозрачной подложке', 'box'),
                                  ('Белый на чёрной подложке', 'solid_box')], label='Стиль', value='outline')
-            font = gr.Dropdown(fonts, label='Шрифт', value=settings.font)
+            font = gr.Dropdown(fonts, label='Шрифт', value=settings.font, allow_custom_value=True)
         size = gr.Slider(60, 160, step=5, value=100, label='Размер шрифта, %')
-        return style, font, size
+        offset = gr.Slider(-1500, 1500, step=10, value=0, label='Сдвиг субтитров, мс',
+                           info='Отрицательное значение показывает текст раньше, положительное — позже.')
+        return mode, style, font, size, offset
 
     def report_to(status, progress):
         def report(value, message):
@@ -164,26 +173,231 @@ def build_ui(settings, *, active=None, sessions=None):
             progress(value, desc=message)
         return report
 
-    def project_view(job, message=None, selected=None):
-        rows = job.candidates()
+    def mask_choices(masks, selected=NEW):
+        choices = [('Новая маска', NEW)]
+        choices.extend((f'{index}. {censor.EFFECTS[mask["effect"]]}', mask['id'])
+                       for index, mask in enumerate(masks, 1))
+        return gr.update(choices=choices, value=selected)
+
+    def saved_mask_summary(masks):
+        summary = f'Сохранено масок для этого клипа: **{len(masks)}**.'
+        if any(next(censor.mask_warnings(mask), None) is not None for mask in masks):
+            summary += ' Проверьте маски с неуверенным отслеживанием в предпросмотре.'
+        return summary
+
+    def mask_fields(job, row, selected=NEW):
+        if row is None:
+            return mask_choices([]), '00:00', '', 'blur', 'track', None, None, '', 'Сначала сохраните клип.'
+        first, _ = pipeline.original_bounds(row)
+        masks = censor.load_masks(job, row['id'])
+        summary = saved_mask_summary(masks)
+        if selected == NEW:
+            return (mask_choices(masks), format_edit_time(row['start'] - first), format_edit_time(row['end'] - first),
+                    'blur', 'track', None, None, '', summary)
+        mask = censor.find_mask(masks, selected)
+        warning = next(censor.mask_warnings(mask), None)
+        time = mask['start'] if warning is None else warning
+        message = ('Укажите кадр, с которого хотите поправить маску.' if warning is None else
+                   f'Проверьте отслеживание с {format_edit_time(warning - first)}.')
+        return (mask_choices(masks, selected), format_edit_time(time - first), format_edit_time(mask['end'] - first),
+                mask['effect'], mask.get('movement', 'track'), None, None, message, summary)
+
+    def mask_candidate(job_id, selected):
+        if not selected or selected == NEW:
+            raise AppError('Сначала сохраните клип.')
+        job = load_job(settings, job_id)
+        return job, pipeline.find_candidate(job.candidates(), selected)
+
+    def select_mask(job_id, selected, identifier):
+        try:
+            return mask_fields(*mask_candidate(job_id, selected), identifier)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def load_mask_frame(job_id, selected, position, progress=gr.Progress()):
+        try:
+            job, row = mask_candidate(job_id, selected)
+            origin = pipeline.original_bounds(row)[0]
+            time = round(origin + parse_edit_time(position), 6)
+            with active.begin() as stop:
+                progress(0, desc='Открываю кадр…')
+                image = censor.frame_at(job, time, stop)
+            frame = {'job': job_id, 'clip': selected, 'time': time, 'image': image, 'points': []}
+            return frame, image, 'Нажмите на первый угол области, которую нужно скрыть.'
+        except (AppError, OSError) as exc:
+            return None, None, str(exc)
+
+    def mark_mask_corner(frame, event: gr.SelectData):
+        from PIL import ImageDraw
+
+        if frame is None:
+            return gr.skip(), gr.skip(), 'Сначала откройте кадр.'
+        image = frame['image'].copy()
+        x, y = event.index
+        corner = (max(0, min(image.width, x)), max(0, min(image.height, y)))
+        points = [*frame['points'], corner] if len(frame['points']) == 1 else [corner]
+        painter = ImageDraw.Draw(image)
+        if len(points) == 2:
+            (x1, y1), (x2, y2) = points
+            painter.rectangle((min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)), outline='#33e4da', width=2)
+            message = 'Область выбрана. Нажмите «Сохранить маску».'
+        else:
+            painter.ellipse((x - 4, y - 4, x + 4, y + 4), fill='#33e4da')
+            message = 'Нажмите на противоположный угол области.'
+        return {**frame, 'points': points}, image, message
+
+    def track_mask(job_id, selected, identifier, frame, position, finish, effect, movement, progress=gr.Progress()):
+        try:
+            job, row = mask_candidate(job_id, selected)
+            origin = pipeline.original_bounds(row)[0]
+            start = round(origin + parse_edit_time(position), 6)
+            end = round(origin + parse_edit_time(finish), 6)
+            if (frame is None or frame['job'] != job_id or frame['clip'] != selected or frame['time'] != start
+                    or len(frame['points']) != 2):
+                raise AppError('Откройте кадр на выбранном времени и отметьте два угла области.')
+            image = frame['image']
+            (x1, y1), (x2, y2) = frame['points']
+            if min(abs(x2 - x1), abs(y2 - y1)) < 8:
+                raise AppError('Выделите область крупнее, захватив немного пространства вокруг объекта.')
+            rectangle = (min(x1, x2) / image.width, min(y1, y2) / image.height,
+                         max(x1, x2) / image.width, max(y1, y2) / image.height)
+            with active.begin() as stop:
+                if movement == 'track':
+                    progress(0, desc='Читаю кадры выбранного интервала…')
+                mask, masks = censor.save_mask(job, selected, None if identifier == NEW else identifier,
+                                              start, end, rectangle, effect, stop,
+                                              lambda value, text: progress(value, desc=text), movement=movement)
+            message = 'Маска сохранена. Обновите предпросмотр клипа.'
+            warning = next(censor.mask_warnings(mask), None)
+            last = mask['sections'][-1]
+            if last['uncertain'] == last['start'] and len(last['positions']) == 1:
+                message += ' На первом кадре мало деталей для отслеживания. Маска закреплена в выбранной области.'
+            elif warning is not None:
+                message += f' Проверьте маску с {format_edit_time(warning - origin)}.'
+            return mask_choices(masks, mask['id']), message, saved_mask_summary(masks), None, None
+        except (AppError, OSError) as exc:
+            return gr.skip(), str(exc), gr.skip(), gr.skip(), gr.skip()
+
+    def delete_mask(job_id, selected, identifier):
+        try:
+            job, row = mask_candidate(job_id, selected)
+            censor.remove_mask(job, row['id'], identifier)
+            return (*mask_fields(job, row), None, None)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def clear_detection(message=''):
+        return None, gr.update(choices=[], value=[], visible=False), gr.update(interactive=False), message
+
+    def scan_masks(job_id, selected, start, end, effect, progress=gr.Progress()):
+        try:
+            job, row = mask_candidate(job_id, selected)
+            origin = pipeline.original_bounds(row)[0]
+            left, right = validate_bounds(parse_edit_time(start), parse_edit_time(end), job.duration, origin=origin)
+            with active.begin() as stop:
+                found = censor_auto.detect_masks(settings, job, left, right, effect, stop,
+                                                 lambda value, message: progress(value, desc=message))
+            if not found:
+                return clear_detection('Автопоиск не нашёл областей в выбранных границах. Можно добавить ручную маску.')
+            choices = [(f'{index}. {format_edit_time(mask["start"] - origin)}–{format_edit_time(mask["end"] - origin)}',
+                        mask['id']) for index, mask in enumerate(found, 1)]
+            draft = {'job': job_id, 'clip': selected, 'masks': found}
+            return (draft, gr.update(choices=choices, value=[identifier for _, identifier in choices], visible=True),
+                    gr.update(interactive=True), f'Найдено областей: {len(found)}. Сохраните нужные маски для экспорта.')
+        except (AppError, OSError) as exc:
+            return gr.skip(), gr.skip(), gr.skip(), str(exc)
+        except Exception:
+            LOG.exception('Ошибка автоцензуры')
+            return gr.skip(), gr.skip(), gr.skip(), 'Ошибка автоцензуры. Подробности в work/streamclip.log.'
+
+    def chosen_masks(job_id, selected, draft, checked, effect):
+        if draft is None or (draft['job'], draft['clip']) != (job_id, selected):
+            return None
+        return [{**mask, 'effect': effect} for mask in draft['masks'] if mask['id'] in (checked or ())]
+
+    def accept_masks(job_id, selected, draft, checked, effect):
+        try:
+            job, _ = mask_candidate(job_id, selected)
+            approved = chosen_masks(job_id, selected, draft, checked, effect)
+            if not approved:
+                raise AppError('Отметьте хотя бы одну найденную область.')
+            masks = censor.save_automatic_masks(job, selected, approved)
+            return (*clear_detection('Маски готовы к экспорту. Обновите предпросмотр.'),
+                    mask_choices(masks), saved_mask_summary(masks), None, None)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def banner_fields(job):
+        saved_banner = banner.load_banner(job)
+        return (gr.update(visible=banner.is_stream(job)), saved_banner.name if saved_banner else '',
+                gr.update(interactive=saved_banner is not None))
+
+    def upload_banner(job_id, upload):
+        try:
+            job = load_job(settings, job_id)
+            banner.save_banner(job, upload)
+            return (*banner_fields(job), 'Баннер сохранён. Обновите предпросмотр.', None, None, None)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def clear_banner(job_id):
+        try:
+            job = load_job(settings, job_id)
+            banner.remove_banner(job)
+            return (*banner_fields(job), 'Баннер убран из клипов этой записи.', None, None)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def review_list_fields(rows, selected):
         choices = [('Добавить отрезок вручную', NEW)]
         choices.extend((f'{LABELS[row["status"]]} · {row["score"]} · {row["title"]}', row['id']) for row in rows)
-        selected = selected or next_pending(rows, None) or (rows[0]['id'] if rows else NEW)
         table = [[row['title'], format_edit_time(row['start']), format_edit_time(row['end']), row['score'],
                   LABELS[row['status']]] for row in rows]
+        return table, gr.update(choices=choices, value=selected)
+
+    def approval_fields(rows, target):
         approved = sorted((row for row in rows if row['status'] == 'approved'),
                           key=lambda row: (row['start'], row['end'], row['id']))
-        export_list = [[row['title'], format_edit_time(row['end'] - row['start'])] for row in approved]
+        edit_labels = {value: label for label, value in EDIT_MODES}
+        export_list = [[row['title'], format_edit_time(row['end'] - row['start']),
+                        edit_labels[row.get('edit_mode', 'full')]] for row in approved]
+        export_choices = [('Все одобренные', EXPORT_ALL)]
+        export_choices.extend((f'{row["title"]} · {format_edit_time(row["start"])}', row['id']) for row in approved)
+        return (f'## Одобренные клипы · {len(approved)}', export_list,
+                gr.update(choices=export_choices, value=target), gr.update(interactive=can_remove_approval(target)))
+
+    def can_remove_approval(target):
+        return bool(target and target != EXPORT_ALL)
+
+    def unapprove_clip(job_id, target, selected):
+        try:
+            if not can_remove_approval(target):
+                raise AppError('Выберите один одобренный клип.')
+            job = load_job(settings, job_id)
+            row = pipeline.remove_approval(job, target)
+            rows = job.candidates()
+            review_status = row['status'] if target == selected else gr.skip()
+            return (f'«{row["title"]}» убран из одобренных.', *review_list_fields(rows, selected),
+                    review_status, *approval_fields(rows, None))
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def project_view(job, message=None, selected=None, *, show_clips=False):
+        rows = job.candidates()
+        selected = selected or next_pending(rows, None) or (rows[0]['id'] if rows else NEW)
         state = job.state()
         message = message or state.get('message', 'Задача создана.')
         recording = RECORDING_TYPES[job.meta['options'].get('recording_type', 'stream')]
         return (job.id, gr.update(choices=list_jobs(settings), value=job.id), message,
-                f'{recording} · {job.source.name} · {format_edit_time(job.duration)}', table,
-                gr.update(choices=choices, value=selected), *candidate_fields(job, selected), None, None,
-                f'## Одобренные клипы · {len(approved)}', export_list)
+                f'{recording} · {job.source.name} · {format_edit_time(job.duration)}', *review_list_fields(rows, selected),
+                *candidate_fields(job, selected), *clear_detection(), '', None, None, *approval_fields(rows, EXPORT_ALL),
+                *banner_fields(job),
+                gr.update(selected='clips') if show_clips else gr.skip())
 
     def candidate_fields(job, selected):
         row = next((item for item in job.candidates() if item['id'] == selected), None)
+        enabled, appearance = pipeline.candidate_subtitles(row, SubtitleAppearance(settings.font, mode='words'))
+        captions = (enabled, appearance.mode, appearance.style, appearance.font, appearance.size, appearance.offset_ms)
         if row:
             reason = row['reason']
             if row.get('origin') == 'video':
@@ -193,13 +407,15 @@ def build_ui(settings, *, active=None, sessions=None):
             help_text = (f'Время внутри клипа · **00:00–{duration}**. '
                          'Чтобы захватить ещё три секунды перед клипом, укажи `-00:03`.')
             return (row['title'], format_edit_time(row['start'] - first), format_edit_time(row['end'] - first),
-                    reason, row['status'], help_text, row.get('focus', 50))
+                    reason, row['status'], help_text, row.get('focus', 50), row.get('edit_mode', 'full'), *captions,
+                    *mask_fields(job, row))
         return ('', '00:00', format_edit_time(min(job.duration, 30)), '', 'pending',
-                'Для нового отрезка укажи время от начала записи. Например, `95:30` — 95 минут 30 секунд.', 50)
+                'Для нового отрезка укажи время от начала записи. Например, `95:30` — 95 минут 30 секунд.',
+                50, 'full', *captions, *mask_fields(job, None))
 
     def select_candidate(job_id, selected):
         try:
-            return (*candidate_fields(load_job(settings, job_id), selected), None)
+            return (*candidate_fields(load_job(settings, job_id), selected), *clear_detection(), '', None)
         except AppError as exc:
             raise gr.Error(str(exc)) from exc
 
@@ -219,7 +435,7 @@ def build_ui(settings, *, active=None, sessions=None):
                                               recording_type=recording_type, low_vram=low_vram)
                     job = pipeline.prepare_job(settings, source or upload, options)
                 pipeline.continue_job(settings, job, stop, report_to(status, progress))
-            return project_view(job, status[-1])
+            return project_view(job, status[-1], show_clips=True)
         except Stopped as exc:
             return project_view(job, str(exc))
         except (AppError, OSError) as exc:
@@ -244,17 +460,19 @@ def build_ui(settings, *, active=None, sessions=None):
             job = load_job(settings, saved_job_id)
             options = AnalysisOptions(**job.meta['options'])
             mode = 'fast' if options.fast_vision else 'detail' if options.visual_analysis else 'speech'
-            return (*project_view(job), str(job.source), None, options.recording_type, mode, options.audio_track,
+            return (*project_view(job, show_clips=True), str(job.source), None, options.recording_type, mode, options.audio_track,
                     options.low_vram, options.whisper_model)
         except AppError as exc:
             raise gr.Error(str(exc)) from exc
 
-    def save(job_id, selected, title, start, end, decision, focus, *, advance=False):
+    def save(job_id, selected, title, start, end, focus, edit_mode, subtitles, mode, style, font, size, offset, decision,
+             *, advance=False):
         try:
             start, end = parse_edit_time(start), parse_edit_time(end)
             job = load_job(settings, job_id)
             row = pipeline.review(job, None if selected == NEW else selected, start, end, title, decision,
-                                  relative=True, focus=focus)
+                                  relative=True, focus=focus, edit_mode=edit_mode,
+                                  subtitle_settings=(subtitles, SubtitleAppearance(font, style, size, mode, offset)))
             message = f'{LABELS[decision]} · {row["title"]}'
             following = next_pending(job.candidates(), row['id']) if advance else None
             if advance and following is None:
@@ -263,45 +481,69 @@ def build_ui(settings, *, active=None, sessions=None):
         except (AppError, OSError) as exc:
             raise gr.Error(str(exc)) from exc
 
-    def make_preview(job_id, selected, start, end, format_name, layout, subtitles, encoder, focus, style, font, size,
-                     progress=gr.Progress()):
+    def make_preview(job_id, selected, start, end, format_name, layout, encoder, focus, edit_mode,
+                     subtitles, mode, style, font, size, offset, draft, checked, effect, progress=gr.Progress()):
         try:
             start, end = parse_edit_time(start), parse_edit_time(end)
             webcam_status = []
+            edit_summary = []
+
+            def report_edit(count, before, after):
+                edit_summary[:] = [count, before, after]
+                if format_name == 'shorts' and layout == 'webcam':
+                    progress(.25, desc='Ищу веб-камеру…')
+                else:
+                    progress(.25, desc='Готовлю предпросмотр…')
+
             with active.begin() as stop:
-                searching = format_name == 'shorts' and layout == 'webcam'
-                progress(0, desc='Ищу веб-камеру…' if searching else 'Готовлю предпросмотр…')
+                if edit_mode != 'full':
+                    progress(0, desc='Ищу затяжные паузы…')
                 path = pipeline.preview(settings, load_job(settings, job_id), start, end,
                                         format_name, layout, subtitles, encoder, stop,
                                         candidate_id=None if selected == NEW else selected, focus=focus,
-                                        on_webcam=webcam_status.append,
-                                        appearance=SubtitleAppearance(font, style, size) if subtitles else None)
-            message = 'Предпросмотр готов. В плеере выбранный отрезок начинается с 0:00.'
+                                        on_webcam=webcam_status.append, edit_mode=edit_mode, on_edit=report_edit,
+                                        appearance=SubtitleAppearance(font, style, size, mode, offset) if subtitles else None,
+                                        draft_masks=chosen_masks(job_id, selected, draft, checked, effect))
+            message = 'Предпросмотр готов.'
+            edit_note = ''
+            if edit_mode != 'full':
+                count, before, after = edit_summary
+                if count:
+                    edit_note = (f'**{format_edit_time(before)} → {format_edit_time(after)}**. '
+                                 f'Вырезано пауз: {count}.')
+                elif edit_mode == 'tight':
+                    edit_note = ('Подходящих пауз не найдено. Чтобы учесть паузы при фоновом звуке или движении, '
+                                 'выберите «По паузам в речи».')
+                else:
+                    edit_note = 'Подходящих пауз по таймкодам речи нет. Показан весь отрезок.'
             if webcam_status == [False]:
                 message += ' Веб-камера не найдена. Показан весь кадр.'
-            return str(path), message
+            return str(path), message, edit_note
         except (AppError, OSError) as exc:
-            return None, str(exc)
+            return None, str(exc), ''
 
-    def make_export(job_id, mode, layout, subtitles, encoder, style, font, size, progress=gr.Progress()):
+    def make_export(job_id, target, mode, layout, encoder, use_current, subtitles, display, style, font, size, offset, progress):
         try:
+            if not target:
+                raise AppError('Выберите, какие клипы экспортировать.')
             status = []
+            appearance = SubtitleAppearance(font, style, size, display, offset) if use_current and subtitles else None
             with active.begin() as stop:
                 paths = pipeline.export(settings, load_job(settings, job_id), mode, layout,
-                                        subtitles, encoder, stop, report_to(status, progress),
-                                        appearance=SubtitleAppearance(font, style, size) if subtitles else None)
+                                        subtitles if use_current else True, encoder, stop, report_to(status, progress),
+                                        appearance=appearance, candidate_id=None if target == EXPORT_ALL else target)
             return [str(path) for path in paths], f'{status[-1]} {paths[0].parent}'
         except (AppError, OSError) as exc:
             return None, str(exc)
 
-    def add_subtitles(source, upload, model, track, low_vram, mode, style, font, size, progress=gr.Progress()):
+    def add_subtitles(source, upload, model, track, low_vram, mode, style, font, size, offset, progress=gr.Progress()):
         status = []
         try:
             options = replace(AnalysisOptions.from_settings(settings), whisper_model=model, audio_track=track,
                               low_vram=low_vram)
             with active.begin() as stop:
                 path = pipeline.subtitle_video(settings, source or upload, options, style, mode, stop,
-                                               report_to(status, progress), font=font, size=size)
+                                               report_to(status, progress), font=font, size=size, offset_ms=offset)
             return str(path), status[-1]
         except (AppError, OSError) as exc:
             return None, str(exc)
@@ -311,111 +553,172 @@ def build_ui(settings, *, active=None, sessions=None):
 
     with gr.Blocks(title='StreamClip AI', analytics_enabled=False) as demo:
         job_id = gr.State()
-        gr.Markdown('# StreamClip AI\nЛокальная нарезка стримов', elem_id='hero')
-        with gr.Tab('Нарезка'), gr.Row():
-            with gr.Column(scale=1, min_width=320):
-                gr.Markdown('## Запись')
-                recording_type = gr.Radio([(label, value) for value, label in RECORDING_TYPES.items()],
-                                          label='Тип записи', value='stream')
-                source = gr.Textbox(label='Путь к локальному MP4/MKV',
-                                    placeholder=r'C:\Видео\стрим.mkv',
-                                    info='Подходит для больших файлов, открывается напрямую.')
-                upload = gr.File(label='Или загрузите файл', file_types=['.mp4', '.mkv'], type='filepath')
-                with gr.Accordion('Настройки анализа', open=False):
-                    low_vram = gr.Checkbox(label='8 ГБ видеопамяти · RTX 3070', value=settings.low_vram,
-                                           info='Заменяет тяжёлый Whisper на medium и уменьшает кадры для анализа.')
-                    model = gr.Dropdown(MODELS, label='Модель Whisper', value=settings.whisper_model)
-                    device = gr.Dropdown([('Авто', 'auto'), ('NVIDIA CUDA', 'cuda'), ('CPU', 'cpu')],
-                                         label='Устройство', value=settings.device)
-                    track = gr.Number(label='Номер аудиодорожки (с нуля)', value=settings.audio_track, precision=0)
+        gr.Markdown('# StreamClip AI', elem_id='hero')
+        with gr.Row():
+            active_source = gr.Textbox(label='Текущая запись', placeholder='Запись не выбрана',
+                                       interactive=False, show_label=False, scale=2, min_width=220)
+            status = gr.Textbox(label='Прогресс и сообщения', placeholder='Готово к работе', interactive=False,
+                                show_label=False, lines=1, max_lines=3, scale=3, min_width=220)
+            stop_button = gr.Button('Остановить', scale=0, min_width=112)
+        with gr.Tabs(selected='recording') as pages:
+            with gr.Tab('Запись', id='recording'), gr.Row():
+                with gr.Column(scale=2, min_width=270):
+                    gr.Markdown('## Сохранённые задачи')
+                    saved = gr.Dropdown(list_jobs(settings), label='Выберите задачу', interactive=True)
                     with gr.Row():
-                        minimum = gr.Number(label='Мин. секунд', value=settings.minimum, precision=0)
-                        maximum = gr.Number(label='Макс. секунд', value=settings.maximum, precision=0,
-                                            minimum=3, maximum=180)
+                        open_button = gr.Button('Открыть', variant='primary')
+                        resume_button = gr.Button('Возобновить')
+                with gr.Column(scale=3, min_width=330):
+                    gr.Markdown('## Новая запись')
+                    recording_type = gr.Radio([(label, value) for value, label in RECORDING_TYPES.items()],
+                                              label='Тип записи', value='stream')
+                    source = gr.Textbox(label='Путь к локальному MP4/MKV', placeholder=r'C:\Видео\стрим.mkv',
+                                        info='Для больших файлов удобнее указать путь.')
+                    upload = gr.File(label='Или загрузите файл', file_types=['.mp4', '.mkv'], type='filepath')
+                    analysis_mode = gr.Dropdown(ANALYSIS_MODES, label='Режим анализа',
+                                                value='detail' if settings.visual_analysis else 'speech',
+                                                info='Подробный режим дополнительно проверяет движение и стыки.')
+                    with gr.Accordion('Настройки анализа', open=False):
+                        low_vram = gr.Checkbox(label='8 ГБ видеопамяти · RTX 3070', value=settings.low_vram,
+                                               info='Заменяет тяжёлый Whisper на medium и уменьшает кадры для анализа.')
+                        with gr.Row():
+                            model = gr.Dropdown(MODELS, label='Модель Whisper', value=settings.whisper_model)
+                            device = gr.Dropdown([('Авто', 'auto'), ('NVIDIA CUDA', 'cuda'), ('CPU', 'cpu')],
+                                                 label='Устройство', value=settings.device)
+                        track = gr.Number(label='Номер аудиодорожки (с нуля)', value=settings.audio_track, precision=0)
+                        with gr.Row():
+                            minimum = gr.Number(label='Мин. секунд', value=settings.minimum, precision=0)
+                            maximum = gr.Number(label='Макс. секунд', value=settings.maximum, precision=0,
+                                                minimum=3, maximum=180)
+                        with gr.Row():
+                            score = gr.Number(label='Мин. оценка', value=settings.score, precision=0)
+                            limit = gr.Number(label='Лимит клипов', value=settings.limit, precision=0)
+                    analyze = gr.Button('Анализировать запись', variant='primary')
+
+            with gr.Tab('Клипы', id='clips'), gr.Row():
+                with gr.Column(scale=3, min_width=310):
+                    selected = gr.Dropdown([], label='Клип для монтажа', interactive=True)
+                    with gr.Accordion('Все кандидаты', open=False):
+                        table = gr.Dataframe(headers=['Клип', 'Начало в записи', 'Конец в записи', 'Оценка', 'Решение'],
+                                             datatype=['str', 'str', 'str', 'number', 'str'],
+                                             interactive=False, max_height=270, show_label=False)
+                    with gr.Tabs(selected='edit'):
+                        with gr.Tab('Монтаж', id='edit'):
+                            title = gr.Textbox(label='Название клипа')
+                            with gr.Row():
+                                start = gr.Textbox(label='Начало (ММ:СС)', placeholder='00:00')
+                                end = gr.Textbox(label='Конец (ММ:СС)', placeholder='01:25')
+                            time_hint = gr.Markdown()
+                            edit_mode = gr.Radio(EDIT_MODES, label='Монтаж клипа', value='full',
+                                                 info='Монтаж по речи может убрать действие без реплик. Проверьте склейки в предпросмотре.')
+                            edit_feedback = gr.Markdown()
+                        with gr.Tab('Кадр', id='frame'):
+                            with gr.Row():
+                                format_name = gr.Dropdown([('16:9', 'wide'), ('9:16', 'shorts')],
+                                                          label='Формат предпросмотра', value='wide')
+                                layout = gr.Dropdown(FRAME_LAYOUTS, label='Кадрирование', value=settings.layout)
+                                encoder = gr.Dropdown(ENCODERS, label='Кодирование', value=settings.encoder)
+                            focus = gr.Slider(0, 100, value=50, step=1, visible=settings.layout == 'focus',
+                                              label='Положение крупного плана',
+                                              info='0 — левый край, 50 — центр, 100 — правый край. Сохраните клип перед экспортом.')
+                            with gr.Accordion('Баннер Twitch', open=False, visible=False) as banner_panel:
+                                banner_name = gr.Textbox(label='Изображение', interactive=False,
+                                                         placeholder='PNG, JPG или WebP',
+                                                         info='Показывается в центре кадра на всей длине клипов этой записи.')
+                                with gr.Row():
+                                    banner_upload = gr.UploadButton('Загрузить баннер', file_types=['.png', '.jpg', '.jpeg', '.webp'],
+                                                                    type='filepath', variant='secondary')
+                                    banner_remove = gr.Button('Убрать баннер', interactive=False)
+                        with gr.Tab('Субтитры', id='clip-captions'):
+                            subtitles = gr.Checkbox(label='Встроить субтитры', value=True)
+                            clip_subtitles = [subtitles, *subtitle_appearance_controls('words')]
+                        with gr.Tab('Цензура', id='censor'):
+                            effects = [(label, value) for value, label in censor.EFFECTS.items()]
+                            mask_summary = gr.Markdown('Выберите клип для цензуры.')
+                            auto_effect = gr.Radio(effects, label='Эффект автоцензуры', value='blur')
+                            auto_draft = gr.State()
+                            auto_regions = gr.CheckboxGroup([], label='Найденные области', visible=False)
+                            with gr.Row():
+                                auto_scan = gr.Button('Найти области автоматически', variant='primary')
+                                auto_save = gr.Button('Сохранить найденные маски', interactive=False)
+                            auto_status = gr.Markdown()
+                            with gr.Accordion('Ручная настройка и сохранённые маски', open=False):
+                                mask_selected = gr.Dropdown([('Новая маска', NEW)], value=NEW, label='Маска', interactive=True)
+                                with gr.Row():
+                                    mask_time = gr.Textbox(value='00:00', label='Время кадра (ММ:СС)')
+                                    mask_end = gr.Textbox(label='Скрывать до (ММ:СС)')
+                                with gr.Row():
+                                    mask_effect = gr.Radio(effects, label='Эффект', value='blur')
+                                    mask_open = gr.Button('Открыть кадр')
+                                mask_movement = gr.Radio(censor.MOVEMENT, label='Положение маски', value='track')
+                                mask_frame = gr.State()
+                                mask_image = gr.Image(type='pil', format='png', label='Кадр для выделения области',
+                                                      interactive=False, height=290, buttons=[])
+                                with gr.Row():
+                                    mask_track = gr.Button('Сохранить маску', variant='primary')
+                                    mask_delete = gr.Button('Удалить маску')
+                                mask_status = gr.Markdown()
+                with gr.Column(scale=5, min_width=300):
                     with gr.Row():
-                        score = gr.Number(label='Мин. оценка', value=settings.score, precision=0)
-                        limit = gr.Number(label='Лимит клипов', value=settings.limit, precision=0)
-                analysis_mode = gr.Dropdown(ANALYSIS_MODES, label='Режим анализа',
-                                            value='detail' if settings.visual_analysis else 'speech',
-                                            info='Быстрый просматривает по одному кадру в секунду. Подробный также проверяет движение и стыки.')
-                analyze = gr.Button('Анализировать запись', variant='primary')
-                saved = gr.Dropdown(list_jobs(settings), label='Сохранённая задача', interactive=True)
-                with gr.Row():
-                    open_button = gr.Button('Открыть')
-                    resume_button = gr.Button('Возобновить')
-                stop_button = gr.Button('Остановить операцию')
-                status = gr.Textbox(label='Прогресс и сообщения', interactive=False, lines=2)
-                active_source = gr.Textbox(label='Текущая запись', interactive=False)
-            with gr.Column(scale=2, min_width=360):
-                gr.Markdown('## Кандидаты')
-                table = gr.Dataframe(headers=['Клип', 'Начало в записи', 'Конец в записи', 'Оценка', 'Решение'],
-                                     datatype=['str', 'str', 'str', 'number', 'str'],
-                                     interactive=False, max_height=270, show_label=False)
-                selected = gr.Dropdown([], label='Клип для монтажа', interactive=True)
-                title = gr.Textbox(label='Название клипа')
-                reason = gr.Textbox(label='Почему выбран', interactive=False)
-                time_hint = gr.Markdown()
-                with gr.Row():
-                    start = gr.Textbox(label='Начало (ММ:СС)', placeholder='00:00')
-                    end = gr.Textbox(label='Конец (ММ:СС)', placeholder='01:25')
-                with gr.Row():
-                    decision = gr.Dropdown([(name, value) for value, name in LABELS.items()],
-                                           label='Решение', value='pending', interactive=True)
-                    save_button = gr.Button('Сохранить клип', variant='primary')
-                with gr.Row():
-                    approve_next = gr.Button('Одобрить и дальше')
-                    reject_next = gr.Button('Отклонить и дальше')
-                with gr.Row():
-                    format_name = gr.Dropdown([('16:9', 'wide'), ('9:16', 'shorts')],
-                                              label='Формат предпросмотра', value='wide')
-                    layout = gr.Dropdown([('Целиком с полями', 'fit'), ('Обрезка по центру', 'crop'),
-                                          ('Весь кадр на размытом фоне · Shorts', 'blur'),
-                                          ('Крупный план + весь кадр · Shorts', 'focus'),
-                                          ('Веб-камера сверху · Shorts', 'webcam')],
-                                         label='Кадрирование', value=settings.layout)
-                    encoder = gr.Dropdown([('Авто (NVENC)', 'auto'), ('CPU', 'cpu')],
-                                          label='Кодирование', value=settings.encoder)
-                focus = gr.Slider(0, 100, value=50, step=1, visible=False, label='Положение крупного плана',
-                                  info='0 — левый край, 50 — центр, 100 — правый край. Сохрани клип, чтобы применить положение при экспорте.')
-                subtitles = gr.Checkbox(label='Встроить субтитры', value=True)
-                with gr.Accordion('Оформление субтитров', open=False):
-                    clip_appearance = subtitle_appearance_controls()
-                preview_button = gr.Button('Предпросмотр границ')
-                video = gr.Video(label='Предпросмотр', format='mp4', interactive=False,
-                                 elem_id='viewer', height=340)
+                        preview_button = gr.Button('Обновить предпросмотр', variant='primary')
+                        save_button = gr.Button('Сохранить клип')
+                    video = gr.Video(label='Предпросмотр', format='mp4', interactive=False,
+                                     elem_id='viewer', height=340)
+                    with gr.Row():
+                        approve_next = gr.Button('Одобрить и дальше', variant='primary', min_width=140)
+                        reject_next = gr.Button('Отклонить и дальше', min_width=140)
+                    with gr.Row():
+                        decision = gr.Dropdown([(name, value) for value, name in LABELS.items()],
+                                               label='Решение', value='pending', interactive=True, min_width=135)
+                        reason = gr.Textbox(label='Почему выбран', interactive=False, lines=1, max_lines=5, scale=3)
+
+            with gr.Tab('Экспорт', id='export'):
                 approved_count = gr.Markdown('## Одобренные клипы · 0')
-                approved_list = gr.Dataframe(headers=['Клип', 'Длительность'], datatype=['str', 'str'],
-                                             value=[], interactive=False, max_height=220, show_label=False)
+                approved_list = gr.Dataframe(headers=['Клип', 'Длительность отрезка', 'Монтаж'], datatype=['str'] * 3,
+                                             value=[], interactive=False, max_height=280, show_label=False)
                 with gr.Row():
-                    shorts = gr.Button('Shorts 1080×1920')
+                    export_target = gr.Dropdown([('Все одобренные', EXPORT_ALL)], value=EXPORT_ALL,
+                                                label='Что экспортировать', interactive=True, scale=3)
+                    unapprove_button = gr.Button('Убрать из одобренных', interactive=False, scale=1)
+                with gr.Accordion('Настройки экспорта', open=False):
+                    with gr.Row():
+                        export_layout = gr.Dropdown(FRAME_LAYOUTS, label='Кадрирование', value=settings.layout)
+                        export_encoder = gr.Dropdown(ENCODERS, label='Кодирование', value=settings.encoder)
+                    export_same_subtitles = gr.Checkbox(label='Применить субтитры выбранного клипа ко всем',
+                                                        value=False, info='Берёт текущие настройки из вкладки «Клипы».')
+                with gr.Row():
+                    shorts = gr.Button('Shorts 1080×1920', variant='primary')
                     wide = gr.Button('Клипы 1920×1080')
                     compilation = gr.Button('Подборка 16:9')
                 files = gr.File(label='Готовые файлы', file_count='multiple', interactive=False)
 
-        with gr.Tab('Субтитры'):
-            subtitle_source = gr.Textbox(label='Путь к смонтированному MP4, MOV или MKV',
-                                         placeholder=r'C:\Видео\ролик после монтажа.mov')
-            subtitle_upload = gr.File(label='Или загрузите видео', file_types=['.mp4', '.mov', '.mkv'],
-                                      type='filepath')
-            with gr.Accordion('Оформление субтитров', open=True):
-                video_appearance = subtitle_appearance_controls()
-                subtitle_mode = gr.Radio([('По одному слову', 'words'), ('Короткими фразами', 'phrases')],
-                                         label='Показ', value='words')
-            with gr.Accordion('Настройки распознавания', open=False):
-                subtitle_low_vram = gr.Checkbox(label='8 ГБ видеопамяти · RTX 3070', value=settings.low_vram,
-                                                info='Заменяет Whisper large-v3 или turbo на medium.')
-                subtitle_model = gr.Dropdown(MODELS, label='Модель Whisper', value=settings.whisper_model)
-                subtitle_track = gr.Number(label='Звуковая дорожка (с нуля)', value=settings.audio_track,
-                                           precision=0, minimum=0, maximum=99)
-            with gr.Row():
-                create_subtitles = gr.Button('Добавить субтитры', variant='primary')
-                stop_subtitles = gr.Button('Остановить')
-            subtitle_status = gr.Textbox(label='Прогресс и сообщения', interactive=False)
-            subtitle_output = gr.File(label='Видео с субтитрами', interactive=False)
+            with gr.Tab('Субтитры к видео', id='video-captions'), gr.Row():
+                with gr.Column(scale=2, min_width=300):
+                    subtitle_source = gr.Textbox(label='Путь к смонтированному MP4, MOV или MKV',
+                                                 placeholder=r'C:\Видео\ролик после монтажа.mov')
+                    subtitle_upload = gr.File(label='Или загрузите видео', file_types=['.mp4', '.mov', '.mkv'],
+                                              type='filepath')
+                    with gr.Accordion('Настройки распознавания', open=False):
+                        subtitle_low_vram = gr.Checkbox(label='8 ГБ видеопамяти · RTX 3070', value=settings.low_vram,
+                                                       info='Заменяет Whisper large-v3 или turbo на medium.')
+                        subtitle_model = gr.Dropdown(MODELS, label='Модель Whisper', value=settings.whisper_model)
+                        subtitle_track = gr.Number(label='Звуковая дорожка (с нуля)', value=settings.audio_track,
+                                                   precision=0, minimum=0, maximum=99)
+                with gr.Column(scale=3, min_width=330):
+                    video_subtitles = subtitle_appearance_controls('words')
+                    create_subtitles = gr.Button('Добавить субтитры', variant='primary')
+                    subtitle_output = gr.File(label='Видео с субтитрами', interactive=False)
 
-        candidate_outputs = [title, start, end, reason, decision, time_hint, focus, video]
+        mask_outputs = [mask_selected, mask_time, mask_end, mask_effect, mask_movement, mask_frame, mask_image,
+                        mask_status, mask_summary]
+        detection_outputs = [auto_draft, auto_regions, auto_save, auto_status]
+        banner_outputs = [banner_panel, banner_name, banner_remove]
+        approval_outputs = [approved_count, approved_list, export_target, unapprove_button]
+        detection_inputs = [job_id, selected, auto_draft, auto_regions, auto_effect]
+        candidate_outputs = [title, start, end, reason, decision, time_hint, focus, edit_mode,
+                             *clip_subtitles, *mask_outputs, *detection_outputs, edit_feedback, video]
         outputs = [job_id, saved, status, active_source, table, selected, *candidate_outputs, files,
-                   approved_count, approved_list]
+                   *approval_outputs, *banner_outputs, pages]
         work = {'concurrency_id': 'media-work', 'concurrency_limit': 1, 'api_visibility': 'private'}
         clip_progress = {**work, 'show_progress_on': status}
         instant_feedback = {**work, 'show_progress': 'hidden'}
@@ -430,33 +733,59 @@ def build_ui(settings, *, active=None, sessions=None):
         upload.upload(lambda: '', outputs=source, queue=False, api_visibility='private')
         stop_button.click(active.cancel, outputs=status, queue=False, api_visibility='private', show_progress='hidden')
         create_subtitles.click(add_subtitles, [subtitle_source, subtitle_upload, subtitle_model, subtitle_track, subtitle_low_vram,
-                                               subtitle_mode, *video_appearance], [subtitle_output, subtitle_status],
-                               show_progress_on=subtitle_status, **work)
-        stop_subtitles.click(active.cancel, outputs=subtitle_status, queue=False, api_visibility='private',
-                             show_progress='hidden')
+                                               *video_subtitles], [subtitle_output, status], **clip_progress)
         selected.input(select_candidate, [job_id, selected], candidate_outputs, **instant_feedback)
-        save_button.click(save, [job_id, selected, title, start, end, decision, focus], outputs, **instant_feedback)
+        banner_upload.upload(upload_banner, [job_id, banner_upload],
+                             [*banner_outputs, status, video, files, banner_upload], **instant_feedback)
+        banner_remove.click(clear_banner, job_id, [*banner_outputs, status, video, files], **instant_feedback)
+        auto_scan.click(scan_masks, [job_id, selected, start, end, auto_effect], detection_outputs,
+                        show_progress_on=auto_status, **work)
+        auto_save.click(accept_masks, detection_inputs, [*detection_outputs, mask_selected, mask_summary, video, files],
+                        **instant_feedback)
+        mask_inputs = [job_id, selected, mask_selected]
+        mask_selected.input(select_mask, mask_inputs, mask_outputs, **instant_feedback)
+        mask_open.click(load_mask_frame, [job_id, selected, mask_time], [mask_frame, mask_image, mask_status],
+                        show_progress_on=mask_status, **work)
+        mask_image.select(mark_mask_corner, mask_frame, [mask_frame, mask_image, mask_status], **instant_feedback)
+        mask_track.click(track_mask, [*mask_inputs, mask_frame, mask_time, mask_end, mask_effect, mask_movement],
+                         [mask_selected, mask_status, mask_summary, video, files], show_progress_on=mask_status, **work)
+        mask_delete.click(delete_mask, mask_inputs, [*mask_outputs, video, files], **instant_feedback)
+        review_inputs = [job_id, selected, title, start, end, focus, edit_mode, *clip_subtitles]
+        save_button.click(save, [*review_inputs, decision], outputs, **instant_feedback)
 
-        layout.input(lambda value: ('shorts' if value in pipeline.VERTICAL_LAYOUTS else gr.skip(),
-                                    gr.update(visible=value == 'focus')),
-                     layout, [format_name, focus], queue=False, api_visibility='private')
+        def sync_layout(value):
+            return value, 'shorts' if value in pipeline.VERTICAL_LAYOUTS else gr.skip(), gr.update(visible=value == 'focus')
+
+        for changed, other in ((layout, export_layout), (export_layout, layout)):
+            changed.input(sync_layout, changed, [other, format_name, focus], queue=False, api_visibility='private')
+        for changed, other in ((encoder, export_encoder), (export_encoder, encoder)):
+            changed.input(lambda value: value, changed, other, queue=False, api_visibility='private')
 
         def bind_review(button, status_value):
-            def save_and_advance(job_id, selected, title, start, end, focus):
-                return save(job_id, selected, title, start, end, status_value, focus, advance=True)
+            def save_and_advance(*values):
+                return save(*values, decision=status_value, advance=True)
 
-            button.click(save_and_advance, [job_id, selected, title, start, end, focus], outputs, **instant_feedback)
+            button.click(save_and_advance, review_inputs, outputs, **instant_feedback)
 
         bind_review(approve_next, 'approved')
         bind_review(reject_next, 'rejected')
-        preview_button.click(make_preview, [job_id, selected, start, end, format_name, layout, subtitles, encoder, focus,
-                                            *clip_appearance],
-                             [video, status], **clip_progress)
+        edit_mode.input(lambda: 'Нажмите «Обновить предпросмотр», чтобы применить монтаж.', outputs=edit_feedback,
+                        queue=False, api_visibility='private')
+        preview_button.click(make_preview, [job_id, selected, start, end, format_name, layout, encoder, focus,
+                                            edit_mode, *clip_subtitles, auto_draft, auto_regions, auto_effect],
+                             [video, status, edit_feedback], **clip_progress)
+        export_target.input(lambda target: gr.update(interactive=can_remove_approval(target)),
+                            export_target, unapprove_button, **instant_feedback)
+        unapprove_button.click(unapprove_clip, [job_id, export_target, selected],
+                               [status, table, selected, decision, *approval_outputs], **instant_feedback)
 
         def bind_export(button, mode):
-            def handler(active_job, layout, subtitles, encoder, style, font, size, progress=gr.Progress()):
-                return make_export(active_job, mode, layout, subtitles, encoder, style, font, size, progress)
-            button.click(handler, [job_id, layout, subtitles, encoder, *clip_appearance], [files, status], **clip_progress)
+            def handler(active_job, target, layout, encoder, use_current, subtitles, display, style, font, size, offset,
+                        progress=gr.Progress()):
+                return make_export(active_job, target, mode, layout, encoder, use_current, subtitles, display, style,
+                                   font, size, offset, progress)
+            button.click(handler, [job_id, export_target, export_layout, export_encoder, export_same_subtitles, *clip_subtitles],
+                         [files, status], **clip_progress)
 
         for button, mode in ((shorts, 'shorts'), (wide, 'wide'), (compilation, 'compilation')):
             bind_export(button, mode)

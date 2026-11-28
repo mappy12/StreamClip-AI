@@ -10,11 +10,12 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from streamclip import pipeline
+from streamclip import banner, censor, censor_auto, pipeline
 from streamclip.media import SubtitleAppearance, command, detect_encoder, extract_audio, probe, validate_bounds, write_ass
+from streamclip.pacing import keep_ranges, keep_speech_ranges, scan_pauses
 from streamclip.rank import FILM_SYSTEM, Ollama, analysis_windows, distinct_clips, parse_response, to_candidate
 from streamclip.settings import AnalysisOptions, AppError, Stopped, VISION_MODEL, load_settings
-from streamclip.storage import Job, check_source, file_lock, read_json, source_signature, write_json
+from streamclip.storage import Job, check_source, file_lock, load_job, read_json, source_signature, write_json
 from streamclip.transcribe import UNITS_VERSION, combine_words, owned_words, speech_units, transcribe
 from streamclip.vision import (FILM_SYSTEM as FILM_VISION_SYSTEM, FrameBatch, Observation, bridge_pairs,
                                motion_reviews, visual_candidate, windows)
@@ -35,6 +36,26 @@ def row(first, last, score=85):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_auto_censor_filters_classes_and_duplicate_boxes(self):
+        import numpy as np
+
+        predictions = np.zeros((1, 22, 4), dtype=np.float32)
+        predictions[0, :4, :] = np.array([[60, 61, 120, 120], [40, 40, 60, 220],
+                                          [40, 40, 30, 30], [20, 20, 40, 20]])
+        for index, (label, score) in enumerate([(3, .8), (3, .6), (1, .95), (4, .9)]):
+            predictions[0, 4 + label, index] = score
+        detections = censor_auto.decode_boxes(predictions, 320, 180)
+        self.assertEqual([3], [detection.label for detection in detections])
+        self.assertEqual((.125, 1 / 6, .25, 5 / 18), detections[0].box)
+
+    def test_pacing_protects_sound_motion_and_recognized_speech(self):
+        words = [{'start': 111, 'end': 115, 'text': 'Тихая реплика'}]
+        still = [(1, 6), (9, 19)]
+        quiet = [(0, 2), (4, 20)]
+        self.assertEqual([[100, 115.9], [118.35, 120]], keep_ranges(100, 120, still, quiet, words))
+        self.assertEqual([], keep_ranges(100, 120, [(0, 20)], [(0, 20)], []))
+        self.assertEqual([], keep_speech_ranges(100, 120, []))
+
     def test_low_vram_caps_whisper_without_replacing_lighter_models(self):
         for name in ('large-v3', 'turbo', 'medium', 'small', 'base', 'tiny'):
             with self.subTest(model=name):
@@ -193,6 +214,101 @@ class ResumeTests(unittest.TestCase):
             pipeline.export(self.settings, self.job, 'wide', 'fit', False, 'cpu', Event(), self.report)
         self.assertEqual([(63.3, 83.3), (63.3, 83.3)], [call.args[3:5] for call in render.call_args_list])
         self.assertEqual('approved', saved['status'])
+
+    def test_auto_censor_tracks_a_brief_gap_and_keeps_manual_masks_when_saved(self):
+        clip = pipeline.review(self.job, None, 10, 12, 'Автоцензура', 'approved')
+        detector = Mock()
+        detector.detect.side_effect = [[], [censor_auto.Detection(4, .8, (.2, .3, .4, .5))], [],
+                                       [censor_auto.Detection(4, .7, (.29, .3, .49, .5))]]
+        manual = {'id': 'manual', 'start': 10, 'end': 12, 'effect': 'pixel', 'sections': []}
+        previous = {**manual, 'id': 'previous', 'origin': 'auto'}
+        write_json(censor.mask_file(self.job, clip['id']), [manual, previous])
+        with patch('streamclip.censor_auto.tracking_frames', return_value=[Path(f'{i}.jpg') for i in range(4)]):
+            detected = censor_auto.detect_masks(self.settings, self.job, 10, 12, 'blur', Event(), Mock(), detector=detector)
+        self.assertEqual([manual, previous], censor.load_masks(self.job, clip['id']))
+        mask, = detected
+        self.assertEqual((10, 10.625), (mask['start'], mask['end']))
+        self.assertEqual([[10.125, .2, .3], [10.375, .29, .3]], mask['sections'][0]['positions'])
+        with patch('streamclip.pipeline.render_clip') as render:
+            pipeline.preview(self.settings, self.job, 0, 2, 'wide', 'fit', False, 'cpu', Event(),
+                             candidate_id=clip['id'], draft_masks=detected)
+        self.assertEqual([manual, mask], render.call_args.kwargs['masks'])
+        self.assertEqual([manual, previous], censor.load_masks(self.job, clip['id']))
+        censor.save_automatic_masks(self.job, clip['id'], detected)
+        self.assertEqual([manual, mask], censor.load_masks(self.job, clip['id']))
+
+    def test_manual_censor_holds_a_fixed_area_and_avoids_drift_on_a_plain_first_frame(self):
+        from PIL import Image
+
+        clip = pipeline.review(self.job, None, 10, 20, 'Маска', 'approved')
+        rectangle = (.2, .3, .4, .5)
+        with patch('streamclip.censor.follow') as track:
+            manual, _ = censor.save_mask(self.job, clip['id'], None, 12, 18, rectangle, 'blur', Event(), Mock(),
+                                         movement='fixed')
+            track.assert_not_called()
+        self.assertEqual('fixed', manual['movement'])
+        self.assertEqual([[12, .2, .3]], manual['sections'][0]['positions'])
+        self.assertEqual([], list(censor.mask_warnings(manual)))
+
+        frame = self.settings.root / 'plain.png'
+        Image.new('RGB', (120, 100), (128, 128, 128)).save(frame)
+        with patch('streamclip.censor.tracking_frames', return_value=[frame, frame]):
+            fallback, _ = censor.save_mask(self.job, clip['id'], None, 12, 18, rectangle, 'blur', Event(), Mock())
+        self.assertEqual([[12, .2, .3]], fallback['sections'][0]['positions'])
+        self.assertEqual([12], list(censor.mask_warnings(fallback)))
+
+    def test_export_only_renders_the_selected_approved_clip(self):
+        first = pipeline.review(self.job, None, 10, 15, 'Первый', 'approved')
+        second = pipeline.review(self.job, None, 30, 40, 'Второй', 'approved')
+        pending = pipeline.review(self.job, None, 50, 55, 'На проверке', 'pending')
+        with patch('streamclip.pipeline.render_clip') as render:
+            pipeline.export(self.settings, self.job, 'wide', 'fit', False, 'cpu', Event(), self.report,
+                            candidate_id=second['id'])
+            self.assertEqual([(30, 40)], [call.args[3:5] for call in render.call_args_list])
+            with self.assertRaises(AppError):
+                pipeline.export(self.settings, self.job, 'wide', 'fit', False, 'cpu', Event(), self.report,
+                                candidate_id=pending['id'])
+            render.reset_mock()
+            pipeline.export(self.settings, self.job, 'wide', 'fit', False, 'cpu', Event(), self.report)
+            self.assertEqual([(first['start'], first['end']), (second['start'], second['end'])],
+                             [call.args[3:5] for call in render.call_args_list])
+
+    def test_remove_approval_preserves_edits_and_excludes_clip_from_later_exports(self):
+        unwanted = pipeline.review(self.job, None, 10, 15, 'Первый', 'approved', focus=80,
+                                   subtitle_settings=(True, SubtitleAppearance('Arial', mode='words')), edit_mode='speech')
+        kept = pipeline.review(self.job, None, 30, 40, 'Второй', 'approved')
+
+        removed = pipeline.remove_approval(self.job, unwanted['id'])
+        expected = {**unwanted, 'status': 'rejected'}
+        self.assertEqual(expected, removed)
+        self.assertEqual([expected, kept], self.job.candidates())
+        with self.assertRaises(AppError):
+            pipeline.remove_approval(self.job, unwanted['id'])
+
+        with patch('streamclip.pipeline.render_clip') as render:
+            pipeline.export(self.settings, self.job, 'wide', 'fit', False, 'cpu', Event(), self.report)
+            render.assert_called_once()
+            self.assertEqual((30, 40), render.call_args.args[3:5])
+
+        restored = pipeline.review(self.job, removed['id'], removed['start'], removed['end'], removed['title'], 'approved')
+        self.assertEqual('approved', restored['status'])
+        self.assertEqual(unwanted['subtitle_settings'], restored['subtitle_settings'])
+
+    def test_speech_edit_uses_transcript_for_preview_and_export_without_scanning_media(self):
+        clip = pipeline.review(self.job, None, 30, 44, 'Паузы', 'approved', edit_mode='speech')
+        write_json(self.job.transcript_dir / 'transcript.json', {'words': [
+            {'start': begin, 'end': end, 'text': 'Реплика'}
+            for begin, end in [(30.2, 32), (33.5, 34), (36, 37), (42, 43)]]})
+        expected = [[30, 34.45], [35.5, 37.45], [41.5, 44]]
+        with patch('streamclip.pacing.scan_pauses', return_value=([], [])) as scan, \
+                patch('streamclip.pipeline.render_clip') as render:
+            pipeline.preview(self.settings, self.job, 0, 14, 'wide', 'fit', False, 'cpu', Event(),
+                             candidate_id=clip['id'], edit_mode='tight')
+            pipeline.preview(self.settings, self.job, 0, 14, 'wide', 'fit', False, 'cpu', Event(),
+                             candidate_id=clip['id'])
+            pipeline.export(self.settings, self.job, 'wide', 'fit', False, 'cpu', Event(), self.report)
+        scan.assert_called_once()
+        self.assertEqual([[], expected, expected], [call.kwargs['ranges'] for call in render.call_args_list])
 
     def test_recovers_transcription_after_first_chunk(self):
         stop = Event()
@@ -399,6 +515,19 @@ class ResumeTests(unittest.TestCase):
         self.assertEqual(dialogues[0][2], dialogues[1][1])
         self.assertEqual(dialogues[1][2], dialogues[2][1])
 
+    def test_word_subtitle_offset_respects_cut_boundaries(self):
+        ass = self.settings.root / 'shifted.ass'
+        words = [{'start': 40.1, 'end': 40.4, 'text': 'Начало'},
+                 {'start': 40.6, 'end': 40.95, 'text': 'Конец'},
+                 {'start': 41.0, 'end': 41.4, 'text': 'За границей'}]
+        for offset, expected in ((200, [('00:00:00.30', '00:00:00.60'), ('00:00:00.80', '00:00:01.00')]),
+                                 (-200, [('00:00:00.00', '00:00:00.20'), ('00:00:00.40', '00:00:00.75')])):
+            with self.subTest(offset=offset):
+                write_ass(ass, words, 40, 41, 720, 1280, 'Arial', mode='words', offset_ms=offset)
+                lines = ass.read_text(encoding='utf-8-sig').splitlines()
+                actual = [tuple(line.split(',')[1:3]) for line in lines if line.startswith('Dialogue:')]
+                self.assertEqual(expected, actual)
+
     def test_subtitle_appearance_changes_preview_and_export_without_changing_timestamps(self):
         row = pipeline.review(self.job, None, 30, 34, 'Клип', 'approved')
         appearance = SubtitleAppearance('Verdana', 'solid_box', 150)
@@ -421,9 +550,182 @@ class ResumeTests(unittest.TestCase):
         self.assertIn(',3,5,0,2,', content)
         self.assertIn('Dialogue: 0,00:00:01.00,00:00:02.00', content)
 
+    def test_saved_subtitles_are_used_per_clip_and_can_be_overridden_for_export(self):
+        captions = SubtitleAppearance('Verdana', 'box', 125, 'words', 120)
+        phrases = replace(captions, mode='phrases')
+        first = pipeline.review(self.job, None, 30, 34, 'По словам', 'approved',
+                                subtitle_settings=(True, captions))
+        pipeline.review(self.job, None, 40, 44, 'Без текста', 'approved', subtitle_settings=(False, captions))
+        pipeline.review(self.job, None, 50, 54, 'Старый клип', 'approved')
+        saved, _, _ = self.job.candidates()
+        default = SubtitleAppearance(self.settings.font)
+        self.assertEqual((True, captions), pipeline.candidate_subtitles(saved, default))
+        write_json(self.job.transcript_dir / 'transcript.json', {'words': [
+            {'start': 31, 'end': 32, 'text': 'Проверка режима'}]})
+        self.job.meta['video_index'] = 0
+
+        with patch('streamclip.pipeline.render', return_value='libx264') as render:
+            by_word = pipeline.preview(self.settings, self.job, 0, 4, 'wide', 'fit', True, 'cpu', Event(),
+                                       candidate_id=first['id'], appearance=captions)
+            by_phrase = pipeline.preview(self.settings, self.job, 0, 4, 'wide', 'fit', True, 'cpu', Event(),
+                                         candidate_id=first['id'], appearance=phrases)
+            self.assertNotEqual(by_word, by_phrase)
+            self.assertEqual(['words', 'phrases'], [call.kwargs['subtitle_mode'] for call in render.call_args_list])
+
+            render.reset_mock()
+            normal = pipeline.export(self.settings, self.job, 'wide', 'fit', True, 'cpu', Event(), self.report)
+            calls = [call.kwargs for call in render.call_args_list]
+            self.assertEqual([True, False, True], [call['subtitles'] for call in calls])
+            self.assertEqual(['words', 'phrases', 'words'], [call['subtitle_mode'] for call in calls])
+            self.assertEqual([120, 0, 0], [call['subtitle_offset_ms'] for call in calls])
+            self.assertEqual(['Verdana', default.font, default.font], [call['font'] for call in calls])
+            self.assertEqual([], calls[1]['words'])
+
+            render.reset_mock()
+            uniform = pipeline.export(self.settings, self.job, 'wide', 'fit', True, 'cpu', Event(), self.report,
+                                      appearance=phrases)
+            self.assertNotEqual(normal[0], uniform[0])
+            self.assertTrue(all(call.kwargs['subtitles'] for call in render.call_args_list))
+            self.assertTrue(all(call.kwargs['subtitle_mode'] == 'phrases' for call in render.call_args_list))
+            self.assertEqual((True, captions), pipeline.candidate_subtitles(self.job.candidates()[0], default))
+
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'требуются FFmpeg и FFprobe')
 class MediaIntegrationTests(unittest.TestCase):
+    def test_stream_banner_stays_centered_throughout_preview_and_export_with_cuts(self):
+        from PIL import Image, ImageDraw
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            recording = root / 'stream.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x180:rate=24',
+                    '-t', '3', '-c:v', 'libx264', recording)
+            job = pipeline.prepare_job(settings, recording, options(visual_analysis=True))
+            clip = pipeline.review(job, None, 0, 3, 'С баннером', 'approved', edit_mode='tight')
+            image_path = root / 'Twitch.png'
+            image = Image.new('RGBA', (240, 100))
+            ImageDraw.Draw(image).rectangle((20, 25, 219, 74), fill=(255, 0, 0, 255))
+            image.save(image_path)
+            stop = Event()
+            with patch('streamclip.pipeline.plan_cuts', return_value=[[0, 1.2], [2, 3]]):
+                original = pipeline.preview(settings, job, 0, 3, 'wide', 'fit', False, 'cpu', stop,
+                                            candidate_id=clip['id'])
+                saved = banner.save_banner(job, image_path)
+                self.assertEqual(saved, banner.load_banner(load_job(settings, job.id)))
+                with Image.open(saved.path) as normalized:
+                    self.assertEqual((200, 50), normalized.size)
+                movie = Job(job.directory, {**job.meta, 'options': {**job.meta['options'], 'recording_type': 'film'}})
+                self.assertIsNone(banner.load_banner(movie))
+                with self.assertRaises(AppError):
+                    banner.save_banner(movie, image_path)
+
+                preview = pipeline.preview(settings, job, 0, 3, 'wide', 'fit', False, 'cpu', stop,
+                                           candidate_id=clip['id'])
+                vertical, = pipeline.export(settings, job, 'shorts', 'fit', False, 'cpu', stop, Mock())
+                self.assertNotEqual(original, preview)
+                for video in (preview, vertical):
+                    output = root / 'frame.png'
+                    for time in (.05, 1.55, 2.12):
+                        command('ffmpeg', '-v', 'error', '-y', '-ss', time, '-i', video, '-frames:v', '1', output)
+                        with Image.open(output) as pixels:
+                            self.assertGreater(pixels.getpixel((pixels.width // 2, pixels.height // 2))[0], 220)
+                            self.assertGreater(pixels.getpixel((10, pixels.height // 2))[2], 220)
+                banner.remove_banner(job)
+                self.assertFalse(saved.path.exists())
+                self.assertEqual(original, pipeline.preview(settings, job, 0, 3, 'wide', 'fit', False, 'cpu', stop,
+                                                            candidate_id=clip['id']))
+
+    def test_censor_tracks_movement_and_renders_both_effects_only_in_the_chosen_interval(self):
+        from PIL import Image, ImageDraw, ImageStat
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            frames = root / 'frames'
+            frames.mkdir()
+            for index in range(40):
+                image = Image.new('RGB', (320, 180), (40, 35, 70))
+                draw = ImageDraw.Draw(image)
+                x = 21 + 3 * index
+                for y in range(12):
+                    for column in range(12):
+                        left, top = x + column * 4, 50 + y * 4
+                        draw.rectangle((left, top, left + 3, top + 3),
+                                       fill='white' if (y + column) % 2 else 'black')
+                image.save(frames / f'{index:03}.png')
+            source = root / 'moving.mp4'
+            command('ffmpeg', '-v', 'error', '-framerate', '10', '-i', frames / '%03d.png',
+                    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', source)
+            job = pipeline.prepare_job(settings, source, options(visual_analysis=True))
+            row = pipeline.review(job, None, 0, 4, 'Объект', 'approved')
+            stop = Event()
+            snapshots = root / 'snapshot.png'
+
+            def contrast(video, time):
+                command('ffmpeg', '-v', 'error', '-y', '-ss', time, '-i', video, '-frames:v', '1', snapshots)
+                with Image.open(snapshots) as image:
+                    image = image.resize((320, 180)).convert('L')
+                    x = 21 + 3 * round(time * 10)
+                    return ImageStat.Stat(image.crop((x + 6, 56, x + 42, 92))).stddev[0]
+
+            original = pipeline.preview(settings, job, 0, 4, 'wide', 'fit', False, 'cpu', stop, candidate_id=row['id'])
+            rendered = []
+            for effect in censor.EFFECTS:
+                mask, _ = censor.save_mask(job, row['id'], None, .5, 3.5, (28/320, 48/180, 88/320, 100/180),
+                                           effect, stop, Mock())
+                points = mask['sections'][0]['positions']
+                self.assertGreater(points[-1][1] - points[0][1], .2)
+                self.assertFalse(list(censor.mask_warnings(mask)))
+                masked = pipeline.preview(settings, job, 0, 4, 'wide', 'fit', False, 'cpu', stop, candidate_id=row['id'])
+                rendered.append(masked)
+                self.assertLess(contrast(masked, 2), contrast(original, 2) / 2)
+                self.assertAlmostEqual(contrast(masked, 3.7), contrast(original, 3.7), delta=3)
+
+                fixed, _ = censor.save_mask(job, row['id'], mask['id'], 2, 3.5, (74/320, 46/180, 133/320, 101/180),
+                                            effect, stop, Mock())
+                self.assertEqual([.5, 2], [section['start'] for section in fixed['sections']])
+                exported, = pipeline.export(settings, job, 'wide', 'fit', False, 'cpu', stop, Mock())
+                self.assertLess(contrast(exported, 2.8), contrast(original, 2.8) / 2)
+                censor.remove_mask(job, row['id'], mask['id'])
+
+            self.assertEqual(2, len(set(rendered)))
+            self.assertFalse(censor.load_masks(job, row['id']))
+
+    def test_tight_edit_uses_same_cuts_for_preview_and_export(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            source = root / 'pauses.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=20',
+                    '-f', 'lavfi', '-i', 'sine=frequency=480:sample_rate=48000',
+                    '-vf', "drawbox=color=black:t=fill:enable='between(t,3,9)',"
+                           "drawbox=x=3:y=3:w=8:h=8:color=white:t=fill:enable='between(t,3,9)*gt(mod(t,0.4),0.2)'",
+                    '-af', "volume=0.25:enable='between(t,3,9)'", '-t', '12', '-c:v', 'libx264', '-c:a', 'aac', source)
+            original = hashlib.sha256(source.read_bytes()).digest()
+            job = pipeline.prepare_job(settings, source, options())
+            clip = pipeline.review(job, None, 1, 11, 'Есть пауза', 'approved', edit_mode='tight')
+            write_json(job.transcript_dir / 'transcript.json', {'words': [
+                {'start': 1.25, 'end': 2.5, 'text': 'До'}, {'start': 9.5, 'end': 10.75, 'text': 'После'}]})
+            stop, notify = Event(), Mock()
+            full = pipeline.preview(settings, job, 0, 10, 'wide', 'fit', True, 'cpu', stop,
+                                    candidate_id=clip['id'], edit_mode='full')
+            with patch('streamclip.pacing.scan_pauses', wraps=scan_pauses) as scan:
+                tight = pipeline.preview(settings, job, 0, 10, 'wide', 'fit', True, 'cpu', stop,
+                                         candidate_id=clip['id'], on_edit=notify)
+                exported, = pipeline.export(settings, job, 'wide', 'fit', True, 'cpu', stop, Mock())
+                scan.assert_called_once_with(job, 1, 11, stop)
+            count, before, after = notify.call_args.args
+            self.assertEqual((1, 10), (count, before))
+            self.assertAlmostEqual(10, probe(full).duration, delta=.1)
+            self.assertGreater(before - after, 4)
+            for path in (tight, exported):
+                metadata = probe(path)
+                self.assertAlmostEqual(after, metadata.duration, delta=.1)
+                self.assertTrue(metadata.audio)
+                command('ffmpeg', '-v', 'error', '-xerror', '-i', path, '-f', 'null', '-')
+            self.assertEqual(original, hashlib.sha256(source.read_bytes()).digest())
+
     def test_webcam_shorts_exports_a_camera_panel_and_falls_back_without_camera(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

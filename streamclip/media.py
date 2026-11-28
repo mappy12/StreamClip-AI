@@ -28,6 +28,8 @@ class SubtitleAppearance:
     font: str
     style: str = 'outline'
     size: int = 100
+    mode: str = 'phrases'
+    offset_ms: int = 0
 
     def __post_init__(self):
         if not isinstance(self.font, str) or not re.fullmatch(r'[\w .-]{1,48}', self.font):
@@ -36,10 +38,20 @@ class SubtitleAppearance:
             raise AppError('Выберите оформление субтитров.')
         if type(self.size) not in (int, float) or not 60 <= self.size <= 160 or self.size != int(self.size):
             raise AppError('Размер субтитров должен быть от 60% до 160%.')
+        if self.mode not in SUBTITLE_MODES:
+            raise AppError('Выберите способ показа субтитров.')
+        if (type(self.offset_ms) not in (int, float) or not -1500 <= self.offset_ms <= 1500
+                or self.offset_ms != int(self.offset_ms)):
+            raise AppError('Сдвиг субтитров должен быть от −1500 до +1500 мс.')
 
     @property
     def cache_options(self):
-        return [] if self.style == 'outline' and self.size == 100 else [self.style, int(self.size)]
+        options = [] if self.style == 'outline' and self.size == 100 else [self.style, int(self.size)]
+        if self.mode == 'words':
+            options.append(self.mode)
+        if self.offset_ms:
+            options.extend(('subtitle-offset', int(self.offset_ms)))
+        return options
 
 
 def check_stop(stop):
@@ -148,6 +160,8 @@ def subtitle_cues(words, start, end, width):
 
 def word_cues(words, start, end):
     for index, word in enumerate(words):
+        if word['start'] >= end:
+            break
         left = max(start, word['start'])
         right = min(end, word['end'], words[index + 1]['start'] if index + 1 < len(words) else end)
         if right <= left:
@@ -162,7 +176,7 @@ def word_cues(words, start, end):
 
 
 def write_ass(path, words, start, end, width, height, font, *, style='outline', mode='phrases', bottom=None,
-              size_percent=100):
+              size_percent=100, offset_ms=0):
     vertical = height > width
     size = max(1, round(width * (0.053 if vertical else 0.031) * size_percent / 100))
     if bottom is None:
@@ -182,8 +196,9 @@ def write_ass(path, words, start, end, width, height, font, *, style='outline', 
     events = []
     line_width = round((34 if vertical else 54) * 100 / size_percent)
     cues = word_cues(words, start, end) if mode == 'words' else subtitle_cues(words, start, end, line_width)
+    offset = offset_ms / 1000
     for left, right, group in cues:
-        first, last = clock_time(left), clock_time(right)
+        first, last = clock_time(left + offset), clock_time(min(end - start, right + offset))
         if last <= first:
             continue
         text = ' '.join(word['text'] for word in group)
@@ -263,12 +278,67 @@ def webcam_layout(width, height, box):
             f'crop={width}:{game_height},setsar=1[game];[camera][game]vstack')
 
 
+def tracked_coordinate(points, axis, origin):
+    if len(points) == 1:
+        return f'{points[0][axis]:.6f}'
+
+    def interval(first, last):
+        if last - first == 1:
+            t0, t1 = points[first][0] - origin, points[last][0] - origin
+            value, target = points[first][axis], points[last][axis]
+            if value == target:
+                return f'{value:.6f}'
+            return f'({value:.6f}+({target - value:.6f})*clip((t-({t0:.6f}))/{t1 - t0:.6f},0,1))'
+        middle = (first + last) // 2
+        boundary = points[middle][0] - origin
+        return f'if(lt(t,{boundary:.6f}),{interval(first, middle)},{interval(middle, last)})'
+
+    return interval(0, len(points) - 1)
+
+
+def censor_filters(masks, start, end):
+    from bisect import bisect_left, bisect_right
+
+    filters = []
+    for mask in masks:
+        sections = mask['sections']
+        for index, section in enumerate(sections):
+            until = sections[index + 1]['start'] if index + 1 < len(sections) else mask['end']
+            left, right = max(start, section['start']), min(end, until)
+            if left >= right:
+                continue
+            points = section['positions']
+            first = max(0, bisect_right(points, left, key=lambda p: p[0]) - 1)
+            last = bisect_left(points, right, lo=first, key=lambda p: p[0]) + 1
+            points = points[first:last]
+            x, y = (tracked_coordinate(points, axis, start) for axis in (1, 2))
+            w, h = section['size']
+            pad_x, pad_y = w * .12, h * .12
+            w, h = min(1, w + 2 * pad_x), min(1, h + 2 * pad_y)
+
+            def coord(dim, value, pad, size):
+                return f'trunc({dim}*clip(({value})-{pad:.6f},0,{1 - size:.6f})/2)*2'
+
+            name = f'censor{len(filters)}'
+            active = f'gte(t,{left - start:.6f})*lt(t,{right - start:.6f})'
+            effect = 'gblur=sigma=35:steps=3' if mask['effect'] == 'blur' else 'pixelize=w=24:h=24'
+            filters.append(f'split=2[{name}base][{name}area];[{name}area]'
+                           f'crop=w=trunc(iw*{w:.6f}/2)*2:h=trunc(ih*{h:.6f}/2)*2:'
+                           f"x='{coord('iw', x, pad_x, w)}':y='{coord('ih', y, pad_y, h)}',"
+                           f"{effect}:enable='{active}'[{name}patch];[{name}base][{name}patch]"
+                           f"overlay=x='{coord('main_w', x, pad_x, w)}':y='{coord('main_h', y, pad_y, h)}':"
+                           f"enable='{active}'")
+    return filters
+
+
 def render(path, output, *, start, end, video_index, audio_track, dimensions, layout,
            words, subtitles, font, encoder, signature, preview=False, stop=None,
-           subtitle_style='outline', subtitle_mode='phrases', subtitle_size=100, focus=50, webcam_box=None):
+           subtitle_style='outline', subtitle_mode='phrases', subtitle_size=100, focus=50, webcam_box=None,
+           masks=(), subtitle_offset_ms=0, banner=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     width, height = dimensions
     filters = []
+    masking = censor_filters(masks, start, end)
     if layout == 'original':
         if width % 2 or height % 2:
             width += width % 2
@@ -276,6 +346,7 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
             filters.append('pad=ceil(iw/2)*2:ceil(ih/2)*2')
     else:
         filters.extend(['fps=20' if preview else 'fps=30', "scale='max(2,trunc(iw*sar/2)*2)':ih", 'setsar=1'])
+        filters.extend(masking)
         if layout == 'webcam':
             filters.append(webcam_layout(width, height, webcam_box))
         elif layout in ('blur', 'focus'):
@@ -292,15 +363,31 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
             if layout == 'webcam':
                 caption_bottom = round(height * .12)
             write_ass(cwd / 'captions.ass', words, start, end, width, height, font,
-                      style=subtitle_style, mode=subtitle_mode, bottom=caption_bottom, size_percent=subtitle_size)
+                      style=subtitle_style, mode=subtitle_mode, bottom=caption_bottom, size_percent=subtitle_size,
+                      offset_ms=subtitle_offset_ms)
             filters.append('ass=captions.ass')
         temp = cwd / 'video.mp4'
         args = ['-nostdin', '-hide_banner', '-v', 'error', '-y', '-ss', f'{start:.3f}',
-                *source_args(path), '-t', f'{end - start:.3f}', '-map', f'0:{video_index}',
-                '-map_metadata', '-1', '-map_chapters', '-1',
-                '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', '60',
-                '-video_track_timescale', '90000', '-movflags', '+faststart']
-        if filters:
+                *source_args(path)]
+        video_stream = f'0:{video_index}'
+        if banner is not None:
+            vertical = height > width
+            banner_width = max(2, round(width * (.64 if vertical else .33)))
+            banner_height = max(2, round(height * (.12 if vertical else .14)))
+            graph = (f'[{video_stream}]{",".join(filters) or "null"}[framed];'
+                     f'[1:v]scale={banner_width}:{banner_height}:force_original_aspect_ratio=decrease,format=rgba[badge];'
+                     '[framed][badge]overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:repeatlast=1[branded]')
+            (cwd / 'video-filter.txt').write_text(graph, encoding='ascii')
+            args.extend(['-protocol_whitelist', 'file', '-f', 'image2', '-pattern_type', 'none', '-i', banner,
+                         '-/filter_complex', 'video-filter.txt'])
+            video_stream = '[branded]'
+        args.extend(['-t', f'{end - start:.3f}', '-map', video_stream, '-map_metadata', '-1', '-map_chapters', '-1',
+                     '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', '60',
+                     '-video_track_timescale', '90000', '-movflags', '+faststart'])
+        if banner is None and masking:
+            (cwd / 'video-filter.txt').write_text(','.join(filters), encoding='ascii')
+            args.extend(['-/filter:v', 'video-filter.txt'])
+        elif banner is None and filters:
             args.extend(['-vf', ','.join(filters)])
         if layout == 'original':
             args.extend(['-fps_mode', 'passthrough', '-map', '0:a', '-c:a', 'aac', '-b:a', '192k'])

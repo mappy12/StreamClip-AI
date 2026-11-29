@@ -5,7 +5,7 @@ import tempfile
 from uuid import uuid4
 
 from . import series
-from .banner import load_banner
+from .banner import DEFAULT_SCALE, load_banner
 from .censor import load_masks, mask_warnings, replace_automatic_masks
 from .media import (SubtitleAppearance, check_stop, concatenate, detect_encoder, probe,
                     render, safe_title, validate_bounds)
@@ -319,6 +319,7 @@ def render_clip(settings, job, output, start, end, format_name, layout, words, s
                           subtitle_style=appearance.style, subtitle_size=appearance.size, subtitle_mode=appearance.mode,
                           signature=job.meta['source'], preview=thumbnail, stop=stop, focus=focus, webcam_box=webcam_box,
                           masks=masks, subtitle_offset_ms=appearance.offset_ms, banner=banner.path if banner else None,
+                          banner_scale=banner.scale if banner else DEFAULT_SCALE,
                           on_render=report_part if on_render is not None and track_progress else None,
                           protected_webcam=protected_webcam)
 
@@ -390,7 +391,7 @@ def preview(settings, job, start, end, format_name, layout, subtitles, encoder, 
                     *appearance.cache_options, *(['cuts', ranges] if ranges else []),
                     *(['masks', CENSOR_RENDER_VERSION, key(masks)] if masks else []),
                     *(['protected-webcam', protected_webcam] if protected_webcam else []),
-                    *(['banner', banner.digest] if banner else [])])
+                    *(banner.cache_options if banner else [])])
         output = settings.previews / f'{name}.mp4'
         if output.is_file():
             check_source(job.meta['source'])
@@ -467,7 +468,7 @@ def export(settings, job, mode, layout, subtitles, encoder, stop, report, *, app
                           *(['cuts', ranges] if ranges else []),
                           *(['masks', CENSOR_RENDER_VERSION, key(masks)] if masks else []),
                           *(['protected-webcam', protected_webcam] if protected_webcam else []),
-                          *(['banner', banner.digest] if banner else [])])[:10]
+                          *(banner.cache_options if banner else [])])[:10]
             output = directory / f'{safe_title(row["title"])}-{format_name}-{suffix}.mp4'
 
             def report_clip(fraction, message):

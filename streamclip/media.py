@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
+from .banner import DEFAULT_SCALE
 from .settings import AppError, Stopped
 from .storage import check_source
 
@@ -414,7 +415,7 @@ def read_encode_progress(path, duration):
 def render(path, output, *, start, end, video_index, audio_track, dimensions, layout,
            words, subtitles, font, encoder, signature, preview=False, stop=None,
            subtitle_style='outline', subtitle_mode='phrases', subtitle_size=100, focus=50, webcam_box=None,
-           masks=(), subtitle_offset_ms=0, banner=None, on_render=None, protected_webcam=None):
+           masks=(), subtitle_offset_ms=0, banner=None, banner_scale=DEFAULT_SCALE, on_render=None, protected_webcam=None):
     output.parent.mkdir(parents=True, exist_ok=True)
     width, height = dimensions
     filters = []
@@ -481,8 +482,9 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
                 input_index += 1
         if banner is not None:
             vertical = height > width
-            banner_width = max(2, round(width * (.64 if vertical else .33)))
-            banner_height = max(2, round(height * (.12 if vertical else .14)))
+            scale = banner_scale / 100
+            banner_width = max(2, round(width * (.64 if vertical else .33) * scale))
+            banner_height = max(2, round(height * (.12 if vertical else .14) * scale))
             graph.extend([
                 f'[{video_stream}]{",".join(filters) or "null"}[framed]',
                 f'[{input_index}:v]scale={banner_width}:{banner_height}:force_original_aspect_ratio=decrease,format=rgba[badge]',

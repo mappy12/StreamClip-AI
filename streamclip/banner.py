@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -9,15 +9,32 @@ from .settings import AppError
 from .storage import file_lock, read_json, write_json
 
 
+MIN_SCALE = 25
+DEFAULT_SCALE = 100
+MAX_SCALE = 150
+
+
 @dataclass(frozen=True)
 class StreamBanner:
     path: Path
     name: str
     digest: str
+    scale: int = DEFAULT_SCALE
+
+    @property
+    def cache_options(self):
+        options = ['banner', self.digest]
+        if self.scale != DEFAULT_SCALE:
+            options.append(self.scale)
+        return options
 
 
 def is_stream(job):
     return job.meta['options'].get('recording_type', 'stream') == 'stream'
+
+
+def supports_banner(job):
+    return job.is_series or is_stream(job)
 
 
 def banner_path(job, digest):
@@ -26,13 +43,13 @@ def banner_path(job, digest):
 
 def load_banner(job):
     metadata = job.directory / 'twitch-banner.json'
-    if not is_stream(job) or not metadata.is_file():
+    if not supports_banner(job) or not metadata.is_file():
         return None
     saved = read_json(metadata)
     if not saved or not re.fullmatch('[0-9a-f]{64}', saved['digest']):
         return None
     path = banner_path(job, saved['digest'])
-    return StreamBanner(path, saved['name'], saved['digest']) if path.is_file() else None
+    return StreamBanner(path, saved['name'], saved['digest'], saved.get('scale', DEFAULT_SCALE)) if path.is_file() else None
 
 
 def encode_banner(source):
@@ -59,10 +76,10 @@ def encode_banner(source):
 
 
 def save_banner(job, upload):
-    if not is_stream(job):
-        raise AppError('Баннер Twitch доступен для записей типа «Стрим».')
+    if not supports_banner(job):
+        raise AppError('Баннер доступен для стримов и серий «Ышортс».')
     if not upload:
-        raise AppError('Выберите изображение для баннера Twitch.')
+        raise AppError('Выберите изображение для баннера.')
     source = Path(upload)
     contents = encode_banner(source)
     digest = sha256(contents).hexdigest()
@@ -74,17 +91,33 @@ def save_banner(job, upload):
                 temp = Path(scratch) / 'banner.png'
                 temp.write_bytes(contents)
                 temp.replace(path)
-        name = source.name
-        write_json(job.directory / 'twitch-banner.json', {'name': name, 'digest': digest})
+        banner = StreamBanner(path, source.name, digest, previous.scale if previous else DEFAULT_SCALE)
+        write_banner(job, banner)
         if previous and previous.path != path:
             previous.path.unlink(missing_ok=True)
-    return StreamBanner(path, name, digest)
+    return banner
+
+
+def write_banner(job, banner):
+    write_json(job.directory / 'twitch-banner.json',
+               {'name': banner.name, 'digest': banner.digest, 'scale': banner.scale})
+
+
+def resize_banner(job, scale):
+    if (type(scale) not in (int, float) or not MIN_SCALE <= scale <= MAX_SCALE
+            or scale != int(scale)):
+        raise AppError(f'Выберите размер баннера от {MIN_SCALE}% до {MAX_SCALE}%.')
+    with file_lock(job.directory / '.lock'):
+        banner = load_banner(job)
+        if banner is None:
+            raise AppError('Сначала загрузите баннер.')
+        write_banner(job, replace(banner, scale=int(scale)))
 
 
 def remove_banner(job):
     with file_lock(job.directory / '.lock'):
         banner = load_banner(job)
-        if is_stream(job):
+        if supports_banner(job):
             (job.directory / 'twitch-banner.json').unlink(missing_ok=True)
         if banner:
             banner.path.unlink(missing_ok=True)

@@ -343,12 +343,17 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
 
     def banner_fields(job):
         saved_banner = banner.load_banner(job)
-        return (gr.update(visible=banner.is_stream(job)), saved_banner.name if saved_banner else '',
-                gr.update(interactive=saved_banner is not None))
+        can_edit = saved_banner is not None
+        fields = (gr.update(visible=banner.supports_banner(job)), saved_banner.name if can_edit else '',
+                  gr.update(interactive=can_edit))
+        if job.is_series:
+            fields += (gr.update(value=saved_banner.scale if can_edit else banner.DEFAULT_SCALE, interactive=can_edit),
+                       gr.update(interactive=can_edit))
+        return fields
 
     def upload_banner(job_id, upload):
         try:
-            job = load_job(settings, job_id)
+            job = load_series(job_id) if series_mode else load_recording(job_id)
             banner.save_banner(job, upload)
             return (*banner_fields(job), 'Баннер сохранён. Обновите предпросмотр.', None, None, None)
         except (AppError, OSError) as exc:
@@ -356,9 +361,17 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
 
     def clear_banner(job_id):
         try:
-            job = load_job(settings, job_id)
+            job = load_series(job_id) if series_mode else load_recording(job_id)
             banner.remove_banner(job)
-            return (*banner_fields(job), 'Баннер убран из клипов этой записи.', None, None)
+            return (*banner_fields(job), 'Баннер убран. Обновите предпросмотр.', None, None)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def save_banner_size(job_id, scale):
+        try:
+            job = load_series(job_id)
+            banner.resize_banner(job, scale)
+            return (*banner_fields(job), 'Размер баннера сохранён. Обновите предпросмотр.', None, None)
         except (AppError, OSError) as exc:
             raise gr.Error(str(exc)) from exc
 
@@ -597,6 +610,7 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
         return (job.id, str(job.source), job.meta['series_target'], profile,
                 gr.update(choices=list_jobs(settings, series_only=True), value=job.id),
                 f'{job.source.name} · {format_edit_time(job.duration)}', *series_edit_view(job, message),
+                *banner_fields(job),
                 gr.update(selected='series-parts') if show_parts else gr.skip())
 
     def prepare_series(source, upload, target, profile, progress=gr.Progress(), *, saved_id=None):
@@ -685,15 +699,22 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
                         focus = gr.Slider(0, 100, value=50, step=1, visible=settings.layout == 'focus',
                                           label='Положение крупного плана',
                                           info='0 — левый край, 50 — центр, 100 — правый край. Сохраните клип перед экспортом.')
-                        if not series_mode:
-                            with gr.Accordion('Баннер Twitch', open=False, visible=False) as banner_panel:
-                                banner_name = gr.Textbox(label='Изображение', interactive=False,
-                                                         placeholder='PNG, JPG или WebP',
-                                                         info='Показывается в центре кадра на всей длине клипов этой записи.')
-                                with gr.Row():
-                                    banner_upload = gr.UploadButton('Загрузить баннер', file_types=['.png', '.jpg', '.jpeg', '.webp'],
-                                                                    type='filepath', variant='secondary')
-                                    banner_remove = gr.Button('Убрать баннер', interactive=False)
+                        with gr.Accordion('Баннер по центру' if series_mode else 'Баннер Twitch',
+                                          open=False, visible=False) as banner_panel:
+                            banner_info = ('Показывается по центру каждой части на всей её длине.' if series_mode else
+                                           'Показывается в центре кадра на всей длине клипов этой записи.')
+                            banner_name = gr.Textbox(label='Изображение', interactive=False, placeholder='PNG, JPG или WebP',
+                                                     info=banner_info)
+                            with gr.Row():
+                                banner_upload = gr.UploadButton('Загрузить баннер', file_types=['.png', '.jpg', '.jpeg', '.webp'],
+                                                                type='filepath', variant='secondary')
+                                banner_remove = gr.Button('Убрать баннер', interactive=False)
+                            if series_mode:
+                                banner_scale = gr.Slider(banner.MIN_SCALE, banner.MAX_SCALE, step=5,
+                                                         value=banner.DEFAULT_SCALE, label='Размер баннера, %',
+                                                         info='100% — стандартный размер. Пропорции сохраняются.',
+                                                         interactive=False)
+                                banner_resize = gr.Button('Сохранить размер', interactive=False)
                     with gr.Tab('Субтитры', id='clip-captions'):
                         subtitles = gr.Checkbox(label='Встроить субтитры', value=True)
                         clip_subtitles = [subtitles, *subtitle_appearance_controls('words')]
@@ -747,15 +768,19 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
         candidate_outputs = [title, start, end, reason, decision, time_hint, focus, edit_mode,
                              *clip_subtitles, *mask_outputs, *detection_outputs, edit_feedback, video]
         review_inputs = [job_id, selected, title, start, end, focus, edit_mode, *clip_subtitles]
-        banner_outputs = [] if series_mode else [banner_panel, banner_name, banner_remove]
+        banner_outputs = [banner_panel, banner_name, banner_remove]
+        if series_mode:
+            banner_outputs.extend([banner_scale, banner_resize])
 
         def bind(files, save_outputs):
             detection_inputs = [job_id, selected, auto_draft, auto_regions, auto_effect]
             selected.input(select_candidate, [job_id, selected], candidate_outputs, **instant_feedback)
-            if not series_mode:
-                banner_upload.upload(upload_banner, [job_id, banner_upload],
-                                     [*banner_outputs, status, video, files, banner_upload], **instant_feedback)
-                banner_remove.click(clear_banner, job_id, [*banner_outputs, status, video, files], **instant_feedback)
+            banner_upload.upload(upload_banner, [job_id, banner_upload],
+                                 [*banner_outputs, status, video, files, banner_upload], **instant_feedback)
+            banner_remove.click(clear_banner, job_id, [*banner_outputs, status, video, files], **instant_feedback)
+            if series_mode:
+                banner_resize.click(save_banner_size, [job_id, banner_scale],
+                                    [*banner_outputs, status, video, files], **instant_feedback)
             auto_scan.click(scan_masks, [job_id, selected, start, end, auto_effect, auto_sensitivity], detection_outputs,
                             show_progress_on=auto_status, **work)
             auto_save.click(accept_masks, detection_inputs, [*detection_outputs, mask_selected, mask_summary, video, files],
@@ -855,7 +880,7 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
             series_editor_outputs = [series_editor.table, series_editor.selected, *series_editor.fields,
                                      series_export_target, series_files, status]
             series_outputs = [series_job_id, series_source, series_target, series_profile, series_saved,
-                              series_active_source, *series_editor_outputs, series_pages]
+                              series_active_source, *series_editor_outputs, *series_editor.banner, series_pages]
             series_editor.bind(series_files, series_editor_outputs)
             bind_encoding(series_editor, series_layout, series_encoder)
             series_upload.upload(lambda: '', outputs=series_source, queue=False, api_visibility='private')

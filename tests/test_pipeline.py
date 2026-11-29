@@ -718,6 +718,59 @@ class MediaIntegrationTests(unittest.TestCase):
                 self.assertEqual(original, pipeline.preview(settings, job, 0, 3, 'wide', 'fit', False, 'cpu', stop,
                                                             candidate_id=clip['id']))
 
+    def test_series_banner_uses_saved_scale_in_preview_and_export_with_subtitles(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            recording = root / 'series.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x180:rate=24',
+                    '-t', '2', '-c:v', 'libx264', recording)
+            job = pipeline.prepare_job(settings, recording, options(recording_type='film'), series_target=30)
+            appearance = SubtitleAppearance('Arial', style='solid_box', size=120, mode='words')
+            clip = pipeline.review(job, None, 0, 2, 'Часть 1', 'approved', subtitle_settings=(True, appearance))
+            write_json(job.transcript_dir / 'transcript.json',
+                       {'words': [{'start': .3, 'end': 1.5, 'text': 'Привет'}], 'units': []})
+            image_path = root / 'banner.png'
+            Image.new('RGB', (200, 36), 'red').save(image_path)
+            stop = Event()
+
+            def preview(current_job):
+                return pipeline.preview(settings, current_job, 0, 2, 'shorts', 'fit', True, 'cpu', stop,
+                                        candidate_id=clip['id'], appearance=appearance)
+
+            def frame_at(video, time):
+                output = root / 'frame.png'
+                command('ffmpeg', '-v', 'error', '-y', '-ss', time, '-i', video, '-frames:v', '1', output)
+                with Image.open(output) as image:
+                    return image.convert('RGB')
+
+            def banner_width(frame):
+                center_y = frame.height // 2
+                red = [x for x in range(frame.width) if frame.getpixel((x, center_y))[0] > 220]
+                self.assertAlmostEqual((red[0] + red[-1]) / 2, frame.width / 2, delta=2)
+                return len(red) / frame.width
+
+            banner.save_banner(job, image_path)
+            normal = preview(job)
+            with self.assertRaises(AppError):
+                banner.resize_banner(job, 0)
+            banner.resize_banner(job, 50)
+            reopened = load_job(settings, job.id)
+            self.assertEqual(50, banner.load_banner(reopened).scale)
+            small = preview(reopened)
+            self.assertNotEqual(normal, small)
+            exported, = pipeline.export(settings, reopened, 'shorts', 'fit', True, 'cpu', stop, Mock())
+            self.assertAlmostEqual(.64, banner_width(frame_at(normal, .6)), delta=.02)
+            for video in (small, exported):
+                self.assertAlmostEqual(.32, banner_width(frame_at(video, .08)), delta=.02)
+                frame = frame_at(video, .6)
+                self.assertAlmostEqual(.32, banner_width(frame), delta=.02)
+                lower = frame.crop((0, frame.height * 7 // 10, frame.width, frame.height))
+                self.assertTrue(any(min(pixel) > 190 for pixel in lower.get_flattened_data()))
+                self.assertAlmostEqual(.32, banner_width(frame_at(video, 1.9)), delta=.02)
+
     def test_censor_tracks_movement_and_renders_both_effects_only_in_the_chosen_interval(self):
         from PIL import Image, ImageDraw, ImageStat
 

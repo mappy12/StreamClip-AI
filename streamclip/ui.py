@@ -8,7 +8,7 @@ from threading import Event, Lock
 from time import monotonic, sleep
 from types import SimpleNamespace
 
-from . import banner, censor, censor_auto, cleanup, downloads, pipeline, quick, recap, series
+from . import banner, censor, censor_auto, cleanup, downloads, outro, pipeline, quick, recap, series
 from .media import DEFAULT_SUBTITLE_SIZE, SubtitleAppearance, validate_bounds
 from .pacing import EDIT_MODES
 from .settings import AnalysisOptions, AppError, MODELS, RECORDING_TYPES, Stopped
@@ -402,6 +402,32 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
             job = load_series(job_id)
             banner.resize_banner(job, scale)
             return (*banner_fields(job), 'Размер баннера сохранён. Обновите предпросмотр.', None, None)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def outro_fields(job):
+        try:
+            ending = outro.load_outro(job) if job else None
+        except (AppError, OSError) as exc:
+            return gr.update(visible=True), str(exc), gr.update(interactive=True)
+        label = f'{ending.name} · {format_edit_time(ending.duration)}' if ending else ''
+        return gr.update(visible=job is not None), label, gr.update(interactive=ending is not None)
+
+    def upload_outro(job_id, upload):
+        try:
+            job = load_series(job_id)
+            with active.begin() as stop:
+                outro.save_outro(settings, job, upload, stop)
+            return (*outro_fields(job), 'Концовка добавлена ко всем частям серии.', None, None, None)
+        except (AppError, OSError) as exc:
+            raise gr.Error(str(exc)) from exc
+
+    def clear_outro(job_id):
+        try:
+            job = load_series(job_id)
+            with active.begin():
+                outro.remove_outro(job)
+            return (*outro_fields(job), 'Концовка убрана из серии.', None, None)
         except (AppError, OSError) as exc:
             raise gr.Error(str(exc)) from exc
 
@@ -942,7 +968,7 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
         return (job.id, str(job.source), job.meta['series_target'], profile,
                 gr.update(choices=list_jobs(settings, series_only=True), value=job.id),
                 f'{job.source.name} · {format_edit_time(job.duration)}', *series_edit_view(job, message),
-                *banner_fields(job),
+                *banner_fields(job), *outro_fields(job),
                 gr.update(selected='series-parts') if show_parts else gr.skip())
 
     def prepare_series(source, upload, target, profile, progress=gr.Progress(), *, saved_id=None):
@@ -1212,7 +1238,7 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
 
         return SimpleNamespace(table=table, selected=selected, decision=decision, fields=candidate_outputs,
                                banner=banner_outputs, layout=layout, encoder=encoder, format_name=format_name,
-                               focus=focus, captions=clip_subtitles, bind=bind)
+                               focus=focus, captions=clip_subtitles, video=video, bind=bind)
 
     title = 'Ышортс' if series_mode else 'StreamClip AI'
     with gr.Blocks(title=title, analytics_enabled=False) as demo:
@@ -1386,6 +1412,13 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
 
                 with gr.Tab('Экспорт', id='series-export'):
                     series_export_target = gr.Dropdown([], label='Что экспортировать', interactive=True)
+                    with gr.Group(visible=False) as outro_panel:
+                        outro_name = gr.Textbox(label='Концовка для всех частей', interactive=False,
+                                               placeholder='MP4, MOV или MKV')
+                        with gr.Row():
+                            outro_upload = gr.UploadButton('Загрузить концовку', file_types=list(outro.EXTENSIONS),
+                                                            type='filepath')
+                            outro_remove = gr.Button('Убрать концовку', interactive=False)
                     with gr.Accordion('Настройки этого экспорта', open=False):
                         per_part = [('Настройки каждой части', PART_SETTINGS)]
                         series_layout = gr.Dropdown([*per_part, *FRAME_LAYOUTS], label='Кадрирование', value=PART_SETTINGS)
@@ -1396,17 +1429,18 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
 
             series_editor_outputs = [series_editor.table, series_editor.selected, *series_editor.fields,
                                      series_export_target, series_files, status]
+            outro_outputs = [outro_panel, outro_name, outro_remove]
             series_outputs = [series_job_id, series_source, series_target, series_profile, series_saved,
-                              series_active_source, *series_editor_outputs, *series_editor.banner, series_pages]
+                              series_active_source, *series_editor_outputs, *series_editor.banner, *outro_outputs, series_pages]
             series_editor.bind(series_files, series_editor_outputs)
 
             deleted_series_outputs = [series_job_id, series_source, series_upload, series_active_source,
-                                      *series_editor_outputs, *series_editor.banner]
+                                      *series_editor_outputs, *series_editor.banner, *outro_outputs]
 
             def reset_deleted_series(deleted, current):
                 if deleted is None or deleted != current:
                     return (gr.skip(),) * len(deleted_series_outputs)
-                return (None, '', None, '', *series_edit_view(None, 'Серия удалена.'), *banner_fields(None))
+                return (None, '', None, '', *series_edit_view(None, 'Серия удалена.'), *banner_fields(None), *outro_fields(None))
 
             bind_series_delete(extra_inputs=[series_job_id], extra_outputs=deleted_series_outputs,
                                after_delete=reset_deleted_series)
@@ -1414,6 +1448,10 @@ def build_ui(settings, *, active=None, sessions=None, series_mode=False):
             series_start.click(prepare_series, [series_source, series_upload, series_target, series_profile],
                                series_outputs, **clip_progress)
             series_resume.click(resume_series, series_saved, series_outputs, **clip_progress)
+            outro_upload.upload(upload_outro, [series_job_id, outro_upload],
+                                [*outro_outputs, status, series_editor.video, series_files, outro_upload], **clip_progress)
+            outro_remove.click(clear_outro, series_job_id, [*outro_outputs, status, series_editor.video, series_files],
+                               **instant_feedback)
             bind_download(series_export, export_series, [series_job_id, series_export_target, series_layout,
                                                           series_encoder, series_subtitles], series_files)
 

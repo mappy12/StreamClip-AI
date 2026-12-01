@@ -9,6 +9,7 @@ from .banner import DEFAULT_SCALE, load_banner
 from .censor import load_masks, mask_warnings, replace_automatic_masks
 from .media import (DEFAULT_SUBTITLE_SIZE, SubtitleAppearance, check_stop, concatenate, detect_encoder, probe,
                     render, safe_title, validate_bounds)
+from .outro import load_outro, render_outro
 from .pacing import plan_cuts, validate_edit_mode
 from .rank import Ollama, PROMPT_VERSION, RECAP_PROMPT_VERSION, distinct_clips, rank
 from .settings import AnalysisOptions, AppError, OLLAMA_MODEL, Stopped, VISION_MODEL
@@ -380,7 +381,7 @@ def series_webcam(job, row, override=None):
 
 def render_clip(settings, job, output, start, end, format_name, layout, words, subtitles, encoder,
                 *, thumbnail=False, stop=None, focus=50, webcam_box=None, appearance=None, ranges=(), masks=(),
-                banner=None, on_render=None, protected_webcam=None, game_view=None, text_overlays=()):
+                banner=None, on_render=None, protected_webcam=None, game_view=None, text_overlays=(), ending=None):
     duration = edited_duration(start, end, ranges)
     if format_name == 'shorts' and not job.is_series and duration > 180.001:
         raise AppError('Для Shorts укажите длительность до 180 секунд.')
@@ -390,6 +391,8 @@ def render_clip(settings, job, output, start, end, format_name, layout, words, s
     if not output.exists():
         appearance = appearance or SubtitleAppearance(settings.font)
         track = None if job.meta.get('audio') == [] else job.meta['options']['audio_track']
+        silent_audio = ending is not None and ending.has_audio and track is None
+        body_progress = .92 if ending else .98
         done = 0.
         message = 'Собираю видео с цензурой…' if masks else 'Собираю видео…'
         if on_render is not None:
@@ -397,7 +400,7 @@ def render_clip(settings, job, output, start, end, format_name, layout, words, s
 
         def render_range(target, left, right, codec, *, track_progress=True):
             def report_part(fraction):
-                on_render(.98 * (done + (right - left) * fraction) / duration, message)
+                on_render(body_progress * (done + (right - left) * fraction) / duration, message)
 
             return render(job.source, target, start=left, end=right, video_index=job.meta['video_index'],
                           audio_track=track, dimensions=dimensions, layout=layout,
@@ -407,26 +410,38 @@ def render_clip(settings, job, output, start, end, format_name, layout, words, s
                           masks=masks, subtitle_offset_ms=appearance.offset_ms, banner=banner.path if banner else None,
                           banner_scale=banner.scale if banner else DEFAULT_SCALE,
                           on_render=report_part if on_render is not None and track_progress else None,
-                          protected_webcam=protected_webcam, game_view=game_view, text_overlays=text_overlays)
+                          protected_webcam=protected_webcam, game_view=game_view, text_overlays=text_overlays,
+                          silent_audio=silent_audio)
 
         codec = encoder
-        if ranges:
+        if ranges or ending:
             output.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='parts-', dir=output.parent) as scratch:
                 directory = Path(scratch)
                 parts = []
-                for index, (left, right) in enumerate(ranges):
+                kept = ranges or ((start, end),)
+                for index, (left, right) in enumerate(kept):
                     part = directory / f'part-{index:03}.mp4'
                     result = render_range(part, left, right, codec)
                     if result != codec:
                         # Keep all parts on the same encoder for stream-copy concatenation.
                         codec = result
-                        for previous, (first, last) in zip(parts, ranges[:index]):
+                        for previous, (first, last) in zip(parts, kept[:index]):
                             render_range(previous, first, last, codec, track_progress=False)
                     parts.append(part)
                     done += right - left
                     if on_render is not None:
-                        on_render(.98 * done / duration, message)
+                        on_render(body_progress * done / duration, message)
+                if ending:
+                    if on_render is not None:
+                        on_render(body_progress, 'Добавляю концовку…')
+                    tail, result = render_outro(ending, dimensions, codec, thumbnail=thumbnail,
+                                                with_audio=track is not None or ending.has_audio, stop=stop)
+                    if result != codec:
+                        codec = result
+                        for previous, (first, last) in zip(parts, kept):
+                            render_range(previous, first, last, codec, track_progress=False)
+                    parts.append(tail)
                 joined = directory / 'joined.mp4'
                 if on_render is not None:
                     on_render(.98, 'Соединяю отрезки…')
@@ -462,6 +477,7 @@ def preview(settings, job, start, end, format_name, layout, subtitles, encoder, 
         if draft_masks is not None:
             masks = replace_automatic_masks(masks, draft_masks)
         banner = load_banner(job)
+        ending = load_outro(job) if job.is_series and format_name == 'shorts' else None
         if edit_mode is None:
             edit_mode = row.get('edit_mode', 'full') if row else 'full'
         ranges = plan_cuts(job, start, end, edit_mode, stop)
@@ -487,7 +503,7 @@ def preview(settings, job, start, end, format_name, layout, subtitles, encoder, 
                     *(['masks', CENSOR_RENDER_VERSION, key(masks)] if masks else []),
                     *(['protected-webcam', protected_webcam] if protected_webcam else []),
                     *(banner.cache_options if banner else []),
-                    *text_cache_options(text_overlays)])
+                    *text_cache_options(text_overlays), *(ending.cache_options if ending else [])])
         output = settings.previews / job.id / f'{name}.mp4'
         legacy = settings.previews / output.name
         if not output.is_file() and legacy.is_file():
@@ -502,7 +518,7 @@ def preview(settings, job, start, end, format_name, layout, subtitles, encoder, 
                            layout, words, subtitles, detect_encoder(encoder), thumbnail=True, stop=stop, focus=focus,
                            webcam_box=webcam_box, appearance=appearance, ranges=ranges, masks=masks, banner=banner,
                            on_render=on_render, protected_webcam=protected_webcam, game_view=game_view,
-                           text_overlays=text_overlays)
+                           text_overlays=text_overlays, ending=ending)
 
 
 def export(settings, job, mode, layout, subtitles, encoder, stop, report, *,
@@ -558,6 +574,7 @@ def export(settings, job, mode, layout, subtitles, encoder, stop, report, *,
                     if subtitles and appearance is None else [(subtitles, appearance or default)] * len(clips))
         words = transcript_words(job, any(enabled for enabled, _ in captions))
         banner = load_banner(job)
+        ending = load_outro(job) if job.is_series and format_name == 'shorts' else None
         encoders = {}
         previews = settings.previews / job.id
         directory = previews if thumbnail else settings.exports / f'{safe_title(job.source.stem)[:32]}-{job.id[:8]}'
@@ -612,7 +629,7 @@ def export(settings, job, mode, layout, subtitles, encoder, stop, report, *,
                           *(['masks', CENSOR_RENDER_VERSION, key(masks)] if masks else []),
                           *(['protected-webcam', protected_webcam] if protected_webcam else []),
                           *(banner.cache_options if banner else []),
-                          *text_cache_options(text_overlays)])[:10]
+                          *text_cache_options(text_overlays), *(ending.cache_options if ending else [])])[:10]
             if join_ids is not None and not thumbnail:
                 suffix = f'{job.id[:8]}-{suffix}'
             output = parts_directory / f'{safe_title(row["title"])}-{format_name}-{suffix}.mp4'
@@ -625,7 +642,7 @@ def export(settings, job, mode, layout, subtitles, encoder, stop, report, *,
                                        enabled, encoders[selected_encoder], stop=stop, focus=focus, webcam_box=webcam_box,
                                        appearance=clip_appearance, ranges=ranges, masks=masks, banner=banner,
                                        on_render=report_clip, protected_webcam=protected_webcam, thumbnail=thumbnail,
-                                       game_view=game_view, text_overlays=text_overlays))
+                                       game_view=game_view, text_overlays=text_overlays, ending=ending))
         if joining:
             join_names = {'compilation': ('Подборка', 'Собираю горизонтальную подборку.'),
                           'recap': ('Обзор-стрима', 'Собираю обзор по хронологии…')}

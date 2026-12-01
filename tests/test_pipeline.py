@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from streamclip import banner, censor, censor_auto, cleanup, pipeline, quick, recap, series
+from streamclip import banner, censor, censor_auto, cleanup, outro, pipeline, quick, recap, series
 from streamclip.media import SubtitleAppearance, command, detect_encoder, extract_audio, probe, validate_bounds, write_ass
 from streamclip.pacing import keep_ranges, keep_speech_ranges, plan_cuts, scan_pauses
 from streamclip.rank import FILM_SYSTEM, Ollama, analysis_windows, distinct_clips, parse_response, to_candidate
@@ -888,6 +888,62 @@ class ResumeTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'требуются FFmpeg и FFprobe')
 class MediaIntegrationTests(unittest.TestCase):
+    def test_series_outro_is_appended_to_each_part_and_uses_matching_audio(self):
+        from PIL import Image
+
+        for audio_in_outro in (False, True):
+            with self.subTest(audio_in_outro=audio_in_outro), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                settings = replace(load_settings(), root=root, encoder='cpu')
+                source, ending = root / 'source.mp4', root / 'Концовка.mov'
+                sine = ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100']
+                command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x180:rate=24',
+                        *([] if audio_in_outro else sine), '-t', '2', '-c:v', 'libx264', source)
+                command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=lime:size=240x120:rate=25',
+                        *(sine if audio_in_outro else []), '-t', '4', '-c:v', 'libx264', ending)
+                job = pipeline.prepare_job(settings, source, options(), series_target=30)
+                first = pipeline.review(job, None, 0, 1, 'Первая', 'approved')
+                pipeline.review(job, None, 1, 2, 'Вторая', 'approved')
+                stop = Event()
+
+                def preview():
+                    return pipeline.preview(settings, job, 0, 1, 'shorts', 'crop', False, 'cpu', stop,
+                                            candidate_id=first['id'])
+
+                original_preview = preview()
+                saved = outro.save_outro(settings, job, ending, stop)
+                self.assertEqual(4, saved.duration)
+                self.assertTrue(ending.is_file())
+                job = load_job(settings, job.id)
+                self.assertEqual(saved, outro.load_outro(job))
+                with patch('streamclip.pipeline.plan_cuts', return_value=[(0, .3), (.65, 1)]):
+                    edited = preview()
+                self.assertAlmostEqual(4.65, probe(edited).duration, delta=.12)
+                self.assertNotEqual(original_preview, edited)
+                exports = pipeline.export(settings, job, 'shorts', 'fit', False, 'cpu', stop, Mock())
+                self.assertEqual(2, len(exports))
+                for path in (edited, *exports):
+                    info = probe(path)
+                    self.assertTrue(info.audio)
+                    if path in exports:
+                        self.assertEqual((1080, 1920), info.dimensions)
+                        self.assertAlmostEqual(5, info.duration, delta=.12)
+                    frame = root / 'frame.png'
+                    for time, channel in ((.12, 2), (3.8, 1)):
+                        command('ffmpeg', '-v', 'error', '-y', '-ss', time, '-i', path, '-frames:v', 1, frame)
+                        with Image.open(frame) as image:
+                            self.assertGreater(image.getpixel((image.width // 2, image.height // 2))[channel], 220)
+                    for left, audible in ((.1, not audio_in_outro), (2, audio_in_outro)):
+                        audio = root / 'audio.wav'
+                        extract_audio(path, audio, left, left + .15, 0)
+                        with wave.open(str(audio), 'rb') as track:
+                            samples = array('h', track.readframes(track.getnframes()))
+                        self.assertEqual(audible, max(map(abs, samples)) > 500)
+                self.assertEqual(2, len(list(saved.path.parent.glob('render-*.mp4'))))
+                outro.remove_outro(job)
+                self.assertIsNone(outro.load_outro(job))
+                self.assertEqual(original_preview, preview())
+
     def test_series_manual_webcam_preview_export_and_reset(self):
         from PIL import Image
 

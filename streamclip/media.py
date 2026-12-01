@@ -112,9 +112,9 @@ class MediaInfo:
     dimensions: tuple[int, int]
 
 
-def probe(path):
+def probe(path, stop=None):
     data = json.loads(command('ffprobe', '-v', 'error', '-show_format', '-show_streams',
-                              '-of', 'json', *source_args(path)))
+                              '-of', 'json', *source_args(path), stop=stop))
     streams = data.get('streams', [])
     videos = [stream for stream in streams if stream['codec_type'] == 'video'
               and not stream.get('disposition', {}).get('attached_pic')]
@@ -435,7 +435,7 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
            subtitle_style='outline', subtitle_mode='phrases', subtitle_size=DEFAULT_SUBTITLE_SIZE,
            focus=50, webcam_box=None,
            masks=(), subtitle_offset_ms=0, banner=None, banner_scale=DEFAULT_SCALE, on_render=None, protected_webcam=None,
-           game_view=None, text_overlays=()):
+           game_view=None, text_overlays=(), pad_video=False, silent_audio=False):
     output.parent.mkdir(parents=True, exist_ok=True)
     width, height = dimensions
     filters = []
@@ -462,6 +462,8 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
             filters.append(f'scale={width}:{height}:force_original_aspect_ratio={aspect}:force_divisible_by=2')
             filters.append(f'crop={width}:{height}' if layout == 'crop'
                            else f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black')
+    if pad_video:
+        filters.append('tpad=stop_mode=clone:stop=-1')
     with tempfile.TemporaryDirectory(prefix='render-', dir=output.parent) as scratch:
         cwd = Path(scratch)
         if subtitles and words:
@@ -521,6 +523,9 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
             args.extend(['-protocol_whitelist', 'file', '-f', 'image2', '-pattern_type', 'none', '-i', overlay])
             graph.append(f'[{video_stream}][{input_index}:v]overlay=0:0:repeatlast=1[withtext]')
             video_stream = 'withtext'
+            input_index += 1
+        if silent_audio:
+            args.extend(['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo'])
         if graph:
             video_stream = f'[{video_stream}]'
             (cwd / 'video-filter.txt').write_text(';'.join(graph), encoding='ascii')
@@ -535,8 +540,9 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
             args.extend(['-vf', ','.join(filters)])
         if layout == 'original':
             args.extend(['-fps_mode', 'passthrough', '-map', '0:a', '-c:a', 'aac', '-b:a', '192k'])
-        elif audio_track is not None:
-            args.extend(['-map', f'0:a:{audio_track}', '-af', 'aresample=48000:async=1:first_pts=0,apad',
+        elif audio_track is not None or silent_audio:
+            audio_stream = f'{input_index}:a:0' if silent_audio else f'0:a:{audio_track}'
+            args.extend(['-map', audio_stream, '-af', 'aresample=48000:async=1:first_pts=0,apad',
                          '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', '160k'])
         progress_file = cwd / 'encode-progress.txt'
         last_progress = 0.0

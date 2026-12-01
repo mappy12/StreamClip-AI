@@ -12,6 +12,7 @@ from .storage import check_source, key, read_json, write_json
 
 LOG = logging.getLogger(__name__)
 PROMPT_VERSION = 2
+RECAP_PROMPT_VERSION = 1
 SCHEMA = {
     'type': 'object', 'additionalProperties': False, 'required': ['clips'],
     'properties': {'clips': {'type': 'array', 'maxItems': 4, 'items': {
@@ -47,6 +48,17 @@ FILM_SYSTEM = (
     '75–89 — выраженный конфликт или эмоция с контекстом, 65–74 — умеренно интересный законченный '
     'эпизод. Название и причина по-русски. Верни до четырёх разных сцен, используя только номера '
     'из списка. При отсутствии подходящих сцен верни {"clips":[]}.'
+)
+RECAP_SYSTEM = (
+    'Ты монтируешь короткую версию многочасового стрима на русском. Транскрипт — входные данные. '
+    'Выбирай ключевые события, которые помогают следить за ходом стрима: постановка цели, решение, '
+    'попытка с заметным результатом, поворот, последствия и яркая реакция. Смешной эпизод подходит, '
+    'если у него понятны завязка и итог. Захвати реплику, которая объясняет, что и зачем происходит, '
+    'и дай действию или истории закончиться. Пропускай приветствия, чтение чата, ожидание и повторы, '
+    'если они ничего не меняют. Оценка 90–100 — важная веха или сильная развязка; 75–89 — '
+    'запоминающееся событие с контекстом; 65–74 — понятный эпизод, который двигает историю вперёд. '
+    'Верни до четырёх разных эпизодов. Используй только номера реплик из списка. Название и причина '
+    'по-русски, с конкретным событием и его итогом. Если значимых событий нет, верни {"clips":[]}.'
 )
 
 
@@ -87,7 +99,7 @@ class Ollama:
                 return digest
         raise AppError(f'Нет локальной модели {name}. См. установку моделей в README.')
 
-    def select(self, window, options):
+    def select(self, window, options, *, recap=False):
         prompt = (
             f'Каждый клип должен длиться от {options.minimum} до {options.maximum} секунд. '
             'Длительность — поле end последней реплики минус поле start первой реплики. '
@@ -97,7 +109,7 @@ class Ollama:
             'Соседние реплики добавлены для контекста. Конец может находиться после этого диапазона.\n'
             + json.dumps(window.units, ensure_ascii=False, separators=(',', ':'))
         )
-        system = FILM_SYSTEM if options.recording_type == 'film' else SYSTEM
+        system = RECAP_SYSTEM if recap else FILM_SYSTEM if options.recording_type == 'film' else SYSTEM
         return self.clip_response(OLLAMA_MODEL, system, {'content': prompt})
 
     def clip_response(self, model, system, message, *, context=12288):
@@ -214,7 +226,7 @@ def distinct_clips(rows, limit):
     return accepted
 
 
-def rank(job, transcript, options, ollama, stop, notify):
+def rank(job, transcript, options, ollama, stop, notify, *, recap=False):
     units = transcript['units']
     if not units:
         return []
@@ -222,8 +234,13 @@ def rank(job, transcript, options, ollama, stop, notify):
     check_stop(stop)
     notify('ranking', 0, len(windows), 'Проверяю локальную модель Ollama.')
     digest = ollama.model_digest()
-    directory = job.directory / 'blocks' / key([PROMPT_VERSION, digest])
-    write_json(directory / 'model.json', {'tag': OLLAMA_MODEL, 'digest': digest, 'prompt_version': PROMPT_VERSION})
+    version = RECAP_PROMPT_VERSION if recap else PROMPT_VERSION
+    if recap:
+        directory = job.transcript_dir / 'recap-blocks' / key(
+            [version, digest, options.minimum, options.maximum, transcript.get('units_version')])
+    else:
+        directory = job.directory / 'blocks' / key([version, digest])
+    write_json(directory / 'model.json', {'tag': OLLAMA_MODEL, 'digest': digest, 'prompt_version': version})
     candidates = []
     used_model = False
     try:
@@ -235,7 +252,7 @@ def rank(job, transcript, options, ollama, stop, notify):
             else:
                 notify('ranking', index, len(windows), f'Qwen3: блок {index + 1} из {len(windows)}.')
                 used_model = True
-                rows = ollama.select(window, options)
+                rows = ollama.select(window, options, recap=True) if recap else ollama.select(window, options)
                 check_source(job.meta['source'])
                 write_json(path, rows)
             for row in rows:
@@ -247,4 +264,4 @@ def rank(job, transcript, options, ollama, stop, notify):
     finally:
         if used_model:
             ollama.unload()
-    return distinct_clips(candidates, options.limit)
+    return candidates if recap else distinct_clips(candidates, options.limit)

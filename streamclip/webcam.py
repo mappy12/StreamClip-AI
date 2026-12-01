@@ -31,6 +31,24 @@ PROMPT = (
 )
 
 
+def validate_manual_box(box):
+    if not isinstance(box, (tuple, list)) or len(box) != 4 or any(
+            type(value) is not int or not 0 <= value <= 1000 for value in box):
+        raise AppError('Укажите область веб-камеры двумя противоположными углами.')
+    left, top, right, bottom = box
+    if right - left < 8 or bottom - top < 8:
+        raise AppError('Выделите веб-камеру целиком двумя противоположными углами.')
+    return list(box)
+
+
+def rectangle_from_points(image_size, points):
+    (x1, y1), (x2, y2) = points
+    if min(abs(x2 - x1), abs(y2 - y1)) < 8:
+        raise AppError('Выделите веб-камеру целиком двумя противоположными углами.')
+    bounds = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    return validate_manual_box([round(1000 * edge / size) for edge, size in zip(bounds, image_size * 2)])
+
+
 def stable_box(boxes):
     valid = []
     for box in boxes:

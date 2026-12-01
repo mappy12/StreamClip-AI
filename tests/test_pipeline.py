@@ -1,7 +1,7 @@
 from array import array
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 import shutil
 import tempfile
@@ -10,12 +10,13 @@ import unittest
 from unittest.mock import Mock, patch
 import wave
 
-from streamclip import banner, censor, censor_auto, pipeline, series
+from streamclip import banner, censor, censor_auto, cleanup, pipeline, quick, recap, series
 from streamclip.media import SubtitleAppearance, command, detect_encoder, extract_audio, probe, validate_bounds, write_ass
-from streamclip.pacing import keep_ranges, keep_speech_ranges, scan_pauses
+from streamclip.pacing import keep_ranges, keep_speech_ranges, plan_cuts, scan_pauses
 from streamclip.rank import FILM_SYSTEM, Ollama, analysis_windows, distinct_clips, parse_response, to_candidate
 from streamclip.settings import AnalysisOptions, AppError, Stopped, VISION_MODEL, load_settings
-from streamclip.storage import Job, check_source, file_lock, list_jobs, load_job, read_json, source_signature, write_json
+from streamclip.storage import Job, check_source, file_lock, key, list_jobs, load_job, read_json, source_signature, write_json
+from streamclip.text_overlay import TextOverlay
 from streamclip.transcribe import UNITS_VERSION, combine_words, owned_words, speech_units, transcribe
 from streamclip.vision import (FILM_SYSTEM as FILM_VISION_SYSTEM, FrameBatch, Observation, bridge_pairs,
                                motion_reviews, visual_candidate, windows)
@@ -36,6 +37,21 @@ def row(first, last, score=85):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_recap_covers_nine_hours_in_order_without_duplicates_or_budget_overrun(self):
+        duration = 9 * 3600
+        candidates = []
+        for chapter in range(18):
+            for index in range(3):
+                start = 1800 * chapter + 60 + 90 * index
+                candidates.append({'id': f'{chapter}-{index}', 'start': start, 'end': start + 55,
+                                   'score': 99 if chapter < 4 else 72, 'status': 'pending'})
+        duplicate = {**candidates[0], 'id': 'dup', 'start': 62, 'end': 119}
+        selected = recap.select_episodes([duplicate, *reversed(candidates)], duration, 30)
+        self.assertEqual(set(range(18)), {row['start'] // 1800 for row in selected})
+        self.assertTrue(all(first['end'] <= second['start'] for first, second in zip(selected, selected[1:])))
+        self.assertLessEqual(sum(row['end'] - row['start'] for row in selected), 30 * 60)
+        self.assertTrue(all(row['status'] == 'approved' and row['edit_mode'] == 'tight' for row in selected))
+
     def test_series_adapts_count_to_forty_minutes_and_keeps_word_boundaries(self):
         duration = 2400
         words = [{'start': i + .15, 'end': i + .8, 'text': 'Итог.' if i % 11 == 4 else 'слово'}
@@ -60,6 +76,16 @@ class SelectionTests(unittest.TestCase):
         alternatives, = series.context_options(words, marks, slots, [5], 5)
         self.assertEqual(['Что случилось? Я остался, потому что дождался помощи.'],
                          [option['до'] for option in alternatives])
+
+    def test_series_can_make_parts_longer_than_three_minutes(self):
+        words = [{'start': i + .15, 'end': i + .8, 'text': 'Итог.'} for i in range(0, 600, 5)]
+        engine = Mock()
+        engine.model_digest.side_effect = AppError('Модель выключена.')
+        rows, _ = series.build_series(Mock(duration=600), {'words': words}, 300, engine, Event(), Mock())
+        self.assertEqual(1, series.target_part_count(600, 600))
+        self.assertEqual(2, len(rows))
+        self.assertTrue(all(row['end'] - row['start'] > 180 for row in rows))
+        self.assertEqual(rows[0]['end'], rows[1]['start'])
 
     def test_auto_censor_filters_classes_and_duplicate_boxes(self):
         import numpy as np
@@ -225,6 +251,137 @@ class ResumeTests(unittest.TestCase):
         })
         self.report = Mock()
 
+    def test_each_speech_pause_threshold_uses_its_own_plan(self):
+        write_json(self.job.transcript_dir / 'transcript.json', {'words': [
+            {'start': start, 'end': end, 'text': 'Слово'}
+            for start, end in [(1, 2), (4.5, 5), (8.5, 9), (13.5, 14), (19, 20)]
+        ]})
+        for mode, count in (('speech', 4), ('speech-3', 3), ('speech-4', 2), ('speech-5', 1)):
+            with self.subTest(mode=mode):
+                self.assertEqual(count, len(plan_cuts(self.job, 0, 20, mode, Event())) - 1)
+
+    def test_series_long_part_passes_preview_and_export_duration_checks(self):
+        self.job.meta.update(duration=600, series_target=600, video_index=0, audio=[])
+        part = pipeline.review(self.job, None, 0, 600, 'Часть', 'approved')
+        with patch('streamclip.pipeline.render', return_value='libx264') as render:
+            pipeline.preview(self.settings, self.job, 0, 600, 'shorts', 'fit', False, 'cpu', Event(),
+                             candidate_id=part['id'])
+            pipeline.export(self.settings, self.job, 'shorts', 'fit', False, 'cpu', Event(), self.report,
+                            candidate_id=part['id'])
+        self.assertEqual([600, 600], [call.kwargs['end'] for call in render.call_args_list])
+
+    def test_series_copies_current_settings_forward_and_exports_with_individual_edits(self):
+        self.job.meta.update(series_target=25)
+        first = pipeline.review(self.job, None, 0, 25, 'Первая', 'approved', render_settings=('fit', 'cpu'))
+        template = pipeline.review(self.job, None, 25, 50, 'Вторая', 'approved')
+        third = pipeline.review(self.job, None, 50, 75, 'Третья', 'rejected', edit_mode='tight')
+        fourth = pipeline.review(self.job, None, 75, 100, 'Четвёртая', 'approved')
+        pipeline.review(self.job, third['id'], 48, 75, third['title'], 'rejected')
+        overlays = (TextOverlay('Начало'), TextOverlay('Серия', 100, 90, 125))
+        style = SubtitleAppearance('Arial', 'box', 110, 'words', 80)
+        written = pipeline.review(self.job, template['id'], 27, 52, 'Монтаж', 'approved', focus=85,
+                                  subtitle_settings=(True, style), edit_mode='speech-4', text_overlays=overlays,
+                                  render_settings=('focus', 'cpu'), apply_next=True)
+        rows = self.job.candidates()
+        self.assertEqual((first, written), tuple(rows[:2]))
+        self.assertEqual((48, 75, 'Третья', 'rejected'),
+                         tuple(rows[2][field] for field in ('start', 'end', 'title', 'status')))
+        self.assertEqual(fourth, {field: rows[3][field] for field in fourth})
+        for part in rows[2:]:
+            self.assertEqual(overlays, pipeline.candidate_text_overlays(part))
+            self.assertEqual((True, style), pipeline.candidate_subtitles(part, style))
+            self.assertEqual((85, 'speech-4', 'focus', 'cpu'),
+                             tuple(part[field] for field in ('focus', 'edit_mode', 'layout', 'encoder')))
+        pipeline.review(self.job, fourth['id'], 75, 100, 'Четвёртая', 'approved',
+                        render_settings=('crop', 'cpu'), text_overlays=(overlays[1],))
+        write_json(self.job.transcript_dir / 'transcript.json', {'words': []})
+        with patch('streamclip.pipeline.render_clip') as render, patch('streamclip.pipeline.plan_cuts', return_value=()) as cuts:
+            render.side_effect = lambda _, __, output, *args, **kwargs: output
+            pipeline.export(self.settings, self.job, 'shorts', 'fit', True, 'cpu', Event(), self.report)
+            self.assertEqual(['fit', 'focus', 'crop'], [call.args[6] for call in render.call_args_list])
+            self.assertEqual(['full', 'speech-4', 'speech-4'], [call.args[3] for call in cuts.call_args_list])
+            self.assertEqual([(), overlays, (overlays[1],)], [call.kwargs['text_overlays'] for call in render.call_args_list])
+            self.assertEqual(85, render.call_args_list[1].kwargs['focus'])
+            render.reset_mock()
+            pipeline.export(self.settings, self.job, 'shorts', 'fit', False, 'cpu', Event(), self.report,
+                            use_part_layout=False, candidate_id=fourth['id'])
+            self.assertEqual('fit', render.call_args.args[6])
+
+    def test_cleanup_preserves_sources_shared_transcripts_and_default_exports(self):
+        self.job.meta['transcript_id'] = 'a' * 24
+        write_json(self.job.directory / 'job.json', self.job.meta)
+        other = Job(self.job.directory.with_name('2' * 24), {**self.job.meta, 'recap_minutes': 30})
+        write_json(other.directory / 'job.json', other.meta)
+        transcript = self.job.transcript_dir / 'transcript.json'
+        write_json(transcript, {'words': []})
+        preview = self.settings.previews / self.job.id / 'preview.mp4'
+        preview.parent.mkdir(parents=True)
+        preview.write_bytes(b'preview')
+        copy = self.settings.work / 'http' / ('f' * 64) / preview.name
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(preview.read_bytes())
+        legacy = self.settings.previews / 'unassigned.mp4'
+        legacy.write_bytes(b'preview for an unknown task')
+        exports = self.settings.exports / f'{self.job.source.stem}-{self.job.id[:8]}'
+        exports.mkdir(parents=True)
+        output = exports / ('clip-shorts-' + 'a' * 10 + '.mp4')
+        output.write_bytes(b'export')
+        plan = cleanup.inspect(self.settings, self.job, remove_upload=True)
+        self.assertEqual({cleanup.JOB, cleanup.PREVIEWS}, set(plan.totals()))
+        preview.write_bytes(b'new preview')
+        with self.assertRaisesRegex(AppError, 'Список файлов изменился'):
+            cleanup.remove(self.settings, self.job.id, plan.fingerprint, remove_upload=True)
+        self.assertTrue(self.job.directory.exists())
+        copy.write_bytes(preview.read_bytes())
+        plan = cleanup.inspect(self.settings, self.job, remove_upload=True)
+        self.assertGreater(cleanup.remove(self.settings, self.job.id, plan.fingerprint, remove_upload=True), 0)
+        self.assertFalse(self.job.directory.exists())
+        self.assertFalse(preview.exists())
+        self.assertFalse(copy.exists())
+        self.assertTrue(all(path.exists() for path in (self.job.source, other.directory, transcript, output, legacy)))
+
+    def test_cleanup_can_remove_an_unshared_upload_and_selected_exports(self):
+        original = self.job.source
+        upload = self.settings.work / 'http' / ('b' * 64) / 'copy.mp4'
+        upload.parent.mkdir(parents=True)
+        upload.write_bytes(b'upload')
+        self.job.meta.update(source=source_signature(upload), transcript_id='c' * 24)
+        write_json(self.job.directory / 'job.json', self.job.meta)
+        transcript = self.job.transcript_dir / 'transcript.json'
+        write_json(transcript, {'words': []})
+        directory = self.settings.exports / f'copy-{self.job.id[:8]}'
+        directory.mkdir(parents=True)
+        output = directory / ('clip-shorts-' + 'e' * 10 + '.mp4')
+        unrelated = directory / 'my-video.mp4'
+        output.write_bytes(b'export')
+        unrelated.write_bytes(b'personal')
+        plan = cleanup.inspect(self.settings, self.job, remove_exports=True, remove_upload=True)
+        self.assertEqual({cleanup.JOB, cleanup.TRANSCRIPT, cleanup.UPLOAD, cleanup.EXPORTS}, set(plan.totals()))
+        cleanup.remove(self.settings, self.job.id, plan.fingerprint, remove_upload=True, remove_exports=True)
+        self.assertFalse(any(path.exists() for path in (upload, output, transcript, self.job.directory)))
+        self.assertTrue(original.exists() and unrelated.exists())
+
+    def test_series_cleanup_removes_generated_files_and_releases_uploaded_copy(self):
+        original = self.job.source
+        upload = self.settings.work / 'http-shorts' / ('b' * 64) / 'copy.mp4'
+        upload.parent.mkdir(parents=True)
+        upload.write_bytes(b'upload')
+        self.job.meta.update(source=source_signature(upload), transcript_id='c' * 24, series_target=30)
+        write_json(self.job.directory / 'job.json', self.job.meta)
+        transcript = self.job.transcript_dir / 'transcript.json'
+        write_json(transcript, {'words': []})
+        archive = self.settings.previews / self.job.id / 'downloads' / 'Клипы.zip'
+        output = self.settings.exports / f'copy-{self.job.id[:8]}' / ('part-shorts-' + 'e' * 10 + '.mp4')
+        for file in (archive, output):
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b'render')
+        flags = {'remove_exports': True, 'remove_upload': True}
+        plan = cleanup.inspect(self.settings, self.job, **flags)
+        cleanup.remove(self.settings, self.job.id, plan.fingerprint, **flags)
+        self.assertEqual([], list_jobs(self.settings, series_only=True))
+        self.assertFalse(any(file.exists() for file in (archive, output, transcript, upload)))
+        self.assertTrue(original.exists())
+
     def test_relative_edits_reopen_with_same_origin_and_export_absolute_bounds(self):
         original = pipeline.review(self.job, None, 58.3, 98.3, 'Клип', 'pending')
         self.assertEqual([58.3, 98.3], pipeline.original_bounds(original))
@@ -270,13 +427,43 @@ class ResumeTests(unittest.TestCase):
 
     def test_saved_recordings_and_series_are_listed_separately(self):
         jobs = self.settings.work / 'jobs'
-        recording_id, film_id, series_id = ('a' * 24, 'b' * 24, 'c' * 24)
+        recording_id, film_id, series_id, recap_id = ('a' * 24, 'b' * 24, 'c' * 24, 'd' * 24)
         write_json(jobs / recording_id / 'job.json', self.job.meta)
         write_json(jobs / film_id / 'job.json',
                    {**self.job.meta, 'options': {**self.job.meta['options'], 'recording_type': 'film'}})
         write_json(jobs / series_id / 'job.json', {**self.job.meta, 'series_target': 50})
+        write_json(jobs / recap_id / 'job.json', {**self.job.meta, 'recap_minutes': 30})
         self.assertEqual({recording_id, film_id}, {identifier for _, identifier in list_jobs(self.settings)})
         self.assertEqual([series_id], [identifier for _, identifier in list_jobs(self.settings, series_only=True)])
+        self.assertEqual([recap_id], [identifier for _, identifier in list_jobs(self.settings, recap_only=True)])
+        self.assertEqual([recording_id], [identifier for _, identifier in list_jobs(self.settings, recording_type='stream')])
+        self.assertEqual([film_id], [identifier for _, identifier in list_jobs(self.settings, recording_type='film')])
+
+    def test_recap_resumes_its_blocks_and_reuses_them_at_another_target_length(self):
+        self.job.meta.update(recap_minutes=30, options=options(limit=1).__dict__)
+        transcript = {'units': simple_units(), 'words': [], 'units_version': UNITS_VERSION}
+        write_json(self.job.transcript_dir / 'transcript.json', transcript)
+        ollama = Mock()
+        ollama.model_digest.return_value = 'a' * 64
+        ollama.select.side_effect = [[row(0, 2)], AppError('Временный сбой')]
+        with self.assertRaises(AppError), self.assertLogs('streamclip.pipeline'):
+            pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual('error', self.job.state()['phase'])
+        ollama.select.reset_mock(side_effect=True)
+        ollama.select.return_value = [row(18, 19)]
+        rows = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual(['0-2', '18-19'], [clip['id'] for clip in rows])
+        self.assertEqual(1, ollama.select.call_count)
+        self.assertTrue(ollama.select.call_args.kwargs['recap'])
+        pipeline.toggle_recap_episode(self.job, '0-2')
+        reopened = pipeline.continue_job(self.settings, self.job, Event(), self.report, ollama=ollama)
+        self.assertEqual('rejected', reopened[0]['status'])
+        new_target = Job(self.job.directory.with_name('2' * 24), {**self.job.meta, 'recap_minutes': 20})
+        ollama.select.reset_mock()
+        revised = pipeline.continue_job(self.settings, new_target, Event(), self.report, ollama=ollama)
+        ollama.select.assert_not_called()
+        self.assertEqual(['0-2', '18-19'], [clip['id'] for clip in revised])
+        self.assertEqual('approved', revised[0]['status'])
 
     def test_auto_censor_tracks_a_brief_gap_and_keeps_manual_masks_when_saved(self):
         clip = pipeline.review(self.job, None, 10, 12, 'Автоцензура', 'approved')
@@ -610,6 +797,24 @@ class ResumeTests(unittest.TestCase):
                 actual = [tuple(line.split(',')[1:3]) for line in lines if line.startswith('Dialogue:')]
                 self.assertEqual(expected, actual)
 
+    def test_word_subtitles_remove_unicode_punctuation_and_preserve_word_times(self):
+        ass = self.settings.root / 'punctuation.ass'
+        words = [{'start': .15, 'end': .35, 'text': '«Привет,»'},
+                 {'start': .35, 'end': .45, 'text': '—'},
+                 {'start': .5, 'end': 1.1, 'text': 'мир! … сегодня？'},
+                 {'start': 1.2, 'end': 1.6, 'text': 'из-за.'}]
+        write_ass(ass, words, 0, 2, 720, 1280, 'Arial', mode='words')
+        lines = [line.split(',', 9) for line in ass.read_text(encoding='utf-8-sig').splitlines()
+                 if line.startswith('Dialogue:')]
+        self.assertEqual(['Привет', 'мир', 'сегодня', 'изза'], [line[-1] for line in lines])
+        self.assertEqual([('00:00:00.15', '00:00:00.35'), ('00:00:00.50', '00:00:00.70'),
+                          ('00:00:00.90', '00:00:01.10'), ('00:00:01.20', '00:00:01.60')],
+                         [tuple(line[1:3]) for line in lines])
+        write_ass(ass, words, 0, 2, 720, 1280, 'Arial', mode='phrases')
+        phrases = [line.split(',', 9)[-1] for line in ass.read_text(encoding='utf-8-sig').splitlines()
+                   if line.startswith('Dialogue:')]
+        self.assertEqual('«Привет,» — мир! … сегодня？ из-за.', ' '.join(phrases))
+
     def test_subtitle_appearance_changes_preview_and_export_without_changing_timestamps(self):
         row = pipeline.review(self.job, None, 30, 34, 'Клип', 'approved')
         appearance = SubtitleAppearance('Verdana', 'solid_box', 150)
@@ -641,6 +846,7 @@ class ResumeTests(unittest.TestCase):
         pipeline.review(self.job, None, 50, 54, 'Старый клип', 'approved')
         saved, _, _ = self.job.candidates()
         default = SubtitleAppearance(self.settings.font)
+        self.assertEqual(140, default.size)
         self.assertEqual((True, captions), pipeline.candidate_subtitles(saved, default))
         write_json(self.job.transcript_dir / 'transcript.json', {'words': [
             {'start': 31, 'end': 32, 'text': 'Проверка режима'}]})
@@ -659,6 +865,7 @@ class ResumeTests(unittest.TestCase):
             calls = [call.kwargs for call in render.call_args_list]
             self.assertEqual([True, False, True], [call['subtitles'] for call in calls])
             self.assertEqual(['words', 'phrases', 'words'], [call['subtitle_mode'] for call in calls])
+            self.assertEqual([125, 140, 140], [call['subtitle_size'] for call in calls])
             self.assertEqual([120, 0, 0], [call['subtitle_offset_ms'] for call in calls])
             self.assertEqual(['Verdana', default.font, default.font], [call['font'] for call in calls])
             self.assertEqual([], calls[1]['words'])
@@ -671,9 +878,216 @@ class ResumeTests(unittest.TestCase):
             self.assertTrue(all(call.kwargs['subtitle_mode'] == 'phrases' for call in render.call_args_list))
             self.assertEqual((True, captions), pipeline.candidate_subtitles(self.job.candidates()[0], default))
 
+    def test_join_checks_the_total_shorts_duration(self):
+        first = pipeline.review(self.job, None, 0, 100, 'Первый', 'pending')
+        second = pipeline.review(self.job, None, 10, 110, 'Второй', 'pending')
+        with self.assertRaisesRegex(AppError, 'Склейка длиннее 3 минут'):
+            pipeline.export(self.settings, self.job, 'shorts', 'fit', False, 'cpu', Event(), self.report,
+                            join_ids=(first['id'], second['id']))
+
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'требуются FFmpeg и FFprobe')
 class MediaIntegrationTests(unittest.TestCase):
+    def test_series_manual_webcam_preview_export_and_reset(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            source = root / 'cameras.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=640x360:rate=24',
+                    '-vf', 'drawbox=0:0:120:90:red:t=fill,drawbox=520:0:120:90:lime:t=fill',
+                    '-t', '2', '-c:v', 'libx264', source)
+            job = pipeline.prepare_job(settings, source, options(), series_target=30)
+            first = pipeline.review(job, None, 0, 1, 'Первая', 'approved')
+            second = pipeline.review(job, None, 1, 2, 'Вторая', 'approved')
+            left, right = [0, 0, 187, 250], [813, 0, 1000, 250]
+            pipeline.review(job, first['id'], 0, 1, 'Первая', 'approved', manual_webcam=left, apply_next=True,
+                            render_settings=('webcam', 'cpu'))
+            job = load_job(settings, job.id)
+            self.assertEqual([left, left], [row['webcam_box'] for row in job.candidates()])
+
+            def preview(box=None):
+                return pipeline.preview(settings, job, 0, 1, 'shorts', 'webcam', False, 'cpu', Event(),
+                                        candidate_id=first['id'], manual_webcam=box)
+
+            with patch('streamclip.pipeline.locate_webcam', return_value=right) as auto:
+                saved = preview()
+                draft = preview(right)
+                exported, = pipeline.export(settings, job, 'shorts', 'fit', False, 'cpu', Event(), Mock(),
+                                            candidate_id=second['id'])
+                auto.assert_not_called()
+                self.assertNotEqual(saved, draft)
+                self.assertEqual(draft, preview([]))
+                auto.assert_called_once()
+            for video, channel in ((saved, 0), (draft, 1), (exported, 0)):
+                frame = root / 'frame.png'
+                command('ffmpeg', '-v', 'error', '-y', '-i', video, '-frames:v', '1', frame)
+                with Image.open(frame) as image:
+                    self.assertGreater(image.getpixel((image.width // 2, image.height // 5))[channel], 220)
+
+            pipeline.review(job, first['id'], 0, 1, 'Первая', 'approved', manual_webcam=[])
+            self.assertNotIn('webcam_box', job.candidates()[0])
+            self.assertEqual(left, job.candidates()[1]['webcam_box'])
+
+    def test_series_webcam_game_crop_matches_saved_horizontal_focus(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            source = root / 'panorama.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=640x360:rate=24',
+                    '-vf', 'drawbox=0:0:280:360:lime:t=fill,drawbox=0:0:77:101:red:t=fill',
+                    '-t', '1', '-c:v', 'libx264', source)
+            job = pipeline.prepare_job(settings, source, options(), series_target=300)
+            part = pipeline.review(job, None, 0, 1, 'Кадр', 'approved', focus=0)
+            stop = Event()
+            with patch('streamclip.pipeline.locate_webcam', return_value=[0, 0, 120, 280]):
+                left = pipeline.preview(settings, job, 0, 1, 'shorts', 'webcam', False, 'cpu', stop,
+                                        candidate_id=part['id'])
+                right = pipeline.preview(settings, job, 0, 1, 'shorts', 'webcam', False, 'cpu', stop,
+                                         candidate_id=part['id'], focus=100)
+                pipeline.review(job, part['id'], 0, 1, 'Кадр', 'approved', focus=100, render_settings=('webcam', 'cpu'))
+                exported, = pipeline.export(settings, job, 'shorts', 'fit', False, 'cpu', stop, Mock())
+            self.assertNotEqual(left, right)
+            for video, channel in ((left, 1), (right, 2), (exported, 2)):
+                frame = root / 'frame.png'
+                command('ffmpeg', '-v', 'error', '-y', '-i', video, '-frames:v', '1', frame)
+                with Image.open(frame) as image:
+                    width, height = image.size
+                    self.assertGreater(image.getpixel((width // 2, height // 5))[0], 220)
+                    self.assertGreater(image.getpixel((width // 2, height * 7 // 10))[channel], 220)
+
+    def test_quick_short_reuses_transcript_and_keeps_game_edges_under_webcam(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            source = root / 'segment.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x180:rate=24',
+                    '-f', 'lavfi', '-i', 'sine=frequency=480:sample_rate=48000',
+                    '-vf', 'drawbox=x=0:y=0:w=80:h=54:color=red:t=fill,drawbox=x=284:y=0:w=36:h=180:color=lime:t=fill',
+                    '-t', '6.5', '-c:v', 'libx264', '-c:a', 'aac', source)
+            analysis = options()
+            job = pipeline.prepare_job(settings, source, analysis, quick_short=True)
+            self.assertTrue(job.is_quick)
+            self.assertEqual([], list_jobs(settings))
+            write_json(job.transcript_dir / 'transcript.json', {'units_version': UNITS_VERSION, 'units': [], 'words': [
+                {'start': .15, 'end': 1.2, 'text': 'Начало'}, {'start': 4.5, 'end': 6.1, 'text': 'Итог'}]})
+            stop = Event()
+            appearance = SubtitleAppearance('Arial', mode='words')
+            edit = quick.ShortOptions('webcam', 'fit', 50, 'speech', True, 'cpu')
+            image = censor.frame_at(job, .25)
+            manual = {'source': job.meta['source'], 'image': image, 'points': [(0, 0), (80, 54)]}
+            with patch('streamclip.quick.locate_webcam', return_value=[0, 0, 250, 300]) as webcam, \
+                    patch('streamclip.transcribe.load_whisper') as whisper:
+                preview = quick.render_short(settings, source, analysis, edit, appearance, stop, Mock(), thumbnail=True)
+                exported = quick.render_short(settings, source, analysis, edit, appearance, stop, Mock(), camera_frame=manual)
+                webcam.assert_called_once()
+                whisper.assert_not_called()
+            for video, dimensions in ((preview, (360, 640)), (exported, (1080, 1920))):
+                info = probe(video)
+                self.assertEqual(dimensions, info.dimensions)
+                self.assertTrue(info.audio)
+                self.assertLess(info.duration, 5.)
+                frame = root / 'frame.png'
+                command('ffmpeg', '-v', 'error', '-y', '-ss', .55, '-i', video, '-frames:v', '1', frame)
+                with Image.open(frame) as image:
+                    pixels = image.convert('RGB')
+                width, height = pixels.size
+                self.assertGreater(pixels.getpixel((width // 2, height // 5))[0], 220)
+                self.assertGreater(pixels.getpixel((width - 10, height * 7 // 10))[1], 220)
+                self.assertTrue(any(min(pixel) > 185 for pixel in
+                                    pixels.crop((0, height * 3 // 4, width, height)).get_flattened_data()))
+
+    def test_recap_exports_in_source_order_and_shortens_quiet_pauses(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            source = root / 'recording.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=160x90:rate=24',
+                    '-f', 'lavfi', '-i', 'sine=frequency=480:sample_rate=48000',
+                    '-vf', "drawbox=color=red:t=fill:enable='gte(t,10.5)'",
+                    '-af', "volume=0.05:enable='between(t,3,8)'", '-t', '14', '-c:v', 'libx264', '-c:a', 'aac', source)
+            job = pipeline.prepare_job(settings, source, options(), recap_minutes=30)
+            pipeline.review(job, None, 11, 13.5, 'Развязка', 'approved', edit_mode='tight')
+            episode = pipeline.review(job, None, 0, 10, 'Завязка', 'approved', edit_mode='tight')
+            write_json(job.transcript_dir / 'transcript.json', {'words': [
+                {'start': 1., 'end': 2.7, 'text': 'Начнём'}, {'start': 8.2, 'end': 9.5, 'text': 'Готово'}]})
+            video, = pipeline.export(settings, job, 'recap', 'fit', False, 'cpu', Event(), Mock())
+            info = probe(video)
+            self.assertEqual((1920, 1080), info.dimensions)
+            self.assertTrue(info.audio)
+            self.assertGreater(info.duration, 7.5)
+            self.assertLess(info.duration, 11)
+            self.assertEqual([video], list(video.parent.glob('*.mp4')))
+            for time, channel in ((.5, 2), (info.duration - .5, 0)):
+                frame = root / 'frame.png'
+                command('ffmpeg', '-v', 'error', '-y', '-ss', time, '-i', video, '-frames:v', '1', frame)
+                with Image.open(frame) as image:
+                    self.assertGreater(image.convert('RGB').getpixel((960, 540))[channel], 220)
+            pipeline.toggle_recap_episode(job, episode['id'])
+            separate, = pipeline.export(settings, job, 'recap-episode', 'fit', False, 'cpu', Event(), Mock(),
+                                        candidate_id=episode['id'])
+            separate_info = probe(separate)
+            self.assertEqual((1920, 1080), separate_info.dimensions)
+            self.assertTrue(separate_info.audio)
+            self.assertAlmostEqual(info.duration - 2.5, separate_info.duration, delta=.12)
+            self.assertEqual('rejected', pipeline.find_candidate(job.candidates(), episode['id'])['status'])
+            self.assertNotEqual(separate, video)
+            self.assertTrue(video.is_file())
+            with self.assertRaisesRegex(AppError, 'Выберите эпизод'):
+                pipeline.export(settings, job, 'recap-episode', 'fit', False, 'cpu', Event(), Mock())
+
+    def test_join_selected_candidates_in_user_order_with_audible_output(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            source = root / 'source.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x180:rate=24',
+                    '-f', 'lavfi', '-i', 'sine=frequency=480', '-vf', "drawbox=color=red:t=fill:enable='gte(t,2)'",
+                    '-t', '4', '-c:v', 'libx264', '-c:a', 'aac', source)
+            job = pipeline.prepare_job(settings, source, options())
+            early = pipeline.review(job, None, .2, 1.2, 'Синий', 'pending')
+            late = pipeline.review(job, None, 2.7, 3.7, 'Красный', 'pending')
+            stop = Event()
+            with self.assertRaisesRegex(AppError, 'два разных клипа'):
+                pipeline.export(settings, job, 'shorts', 'fit', False, 'cpu', stop, Mock(),
+                                join_ids=(late['id'], late['id']))
+
+            def join(order, *, thumbnail=False):
+                video, = pipeline.export(settings, job, 'shorts', 'fit', False, 'cpu', stop, Mock(),
+                                         join_ids=order, thumbnail=thumbnail)
+                info = probe(video)
+                self.assertEqual((360, 640) if thumbnail else (1080, 1920), info.dimensions)
+                self.assertAlmostEqual(2., info.duration, delta=.12)
+                self.assertTrue(info.audio)
+                return video
+
+            def center_rgb(video, time):
+                frame = root / 'frame.png'
+                command('ffmpeg', '-v', 'error', '-y', '-ss', time, '-i', video, '-frames:v', '1', frame)
+                with Image.open(frame) as image:
+                    return image.convert('RGB').getpixel((image.width // 2, image.height // 2))
+
+            chosen = (late['id'], early['id'])
+            preview = join(chosen, thumbnail=True)
+            exported = join(chosen)
+            reversed_preview = join(chosen[::-1], thumbnail=True)
+            for video in (preview, exported):
+                self.assertGreater(center_rgb(video, .25)[0], 220)
+                self.assertGreater(center_rgb(video, 1.25)[2], 220)
+            self.assertNotEqual(preview, reversed_preview)
+            self.assertGreater(center_rgb(reversed_preview, .25)[2], 220)
+            self.assertEqual([exported], list(exported.parent.glob('*.mp4')))
+            self.assertEqual([early, late], job.candidates())
+
     def test_stream_banner_stays_centered_throughout_preview_and_export_with_cuts(self):
         from PIL import Image, ImageDraw
 
@@ -717,6 +1131,64 @@ class MediaIntegrationTests(unittest.TestCase):
                 self.assertFalse(saved.path.exists())
                 self.assertEqual(original, pipeline.preview(settings, job, 0, 3, 'wide', 'fit', False, 'cpu', stop,
                                                             candidate_id=clip['id']))
+
+    def test_series_multiple_text_overlays_preview_export_and_legacy_migration(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings = replace(load_settings(), root=root, encoder='cpu')
+            recording = root / 'series.mp4'
+            command('ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:size=320x180:rate=24',
+                    '-t', '2', '-c:v', 'libx264', recording)
+            job = pipeline.prepare_job(settings, recording, options(), series_target=30)
+            top_left = TextOverlay('Текст\n50% {тест}', 0, 0, 100)
+            bottom_right = TextOverlay('Вторая надпись', 100, 100, 125)
+            part = pipeline.review(job, None, 0, 1, 'Часть 1', 'approved')
+            next_part = pipeline.review(job, None, 1, 2, 'Часть 2', 'approved')
+            write_json(job.candidates_path, [{**part, 'text_overlay': asdict(top_left)}, next_part])
+            self.assertEqual(pipeline.candidate_text_overlays(job.candidates()[0]), (top_left,))
+            self.assertFalse(pipeline.candidate_text_overlays(next_part))
+            image_path = root / 'banner.png'
+            Image.new('RGB', (200, 36), 'red').save(image_path)
+            banner.save_banner(job, image_path)
+            stop = Event()
+
+            def preview(draft=None):
+                return pipeline.preview(settings, job, 0, 1, 'shorts', 'crop', False, 'cpu', stop,
+                                        candidate_id=part['id'], text_overlays=draft)
+
+            def text_mask(video, timestamp):
+                output = root / 'frame.png'
+                command('ffmpeg', '-v', 'error', '-y', '-ss', timestamp, '-i', video, '-frames:v', '1', output)
+                with Image.open(output) as image:
+                    self.assertGreater(image.getpixel((image.width // 2, image.height // 2))[0], 220)
+                    return image.convert('L').point(lambda value: 255 if value > 170 else 0)
+
+            first = preview()
+            overlays = (top_left, bottom_right)
+            both = preview(overlays)
+            self.assertNotEqual(first, both)
+            pipeline.review(job, part['id'], 0, 1, 'Часть 1', 'approved', text_overlays=overlays)
+            loaded = load_job(settings, job.id)
+            saved = loaded.candidates()[0]
+            self.assertNotIn('text_overlay', saved)
+            self.assertEqual(pipeline.candidate_text_overlays(saved), overlays)
+            exported, = pipeline.export(settings, loaded, 'shorts', 'crop', False, 'cpu', stop, Mock(),
+                                        candidate_id=part['id'])
+            for video in (both, exported):
+                mask = text_mask(video, .8)
+                width, height = mask.size
+                x0, y0, _, _ = mask.crop((0, 0, width, height // 2)).getbbox()
+                _, _, x1, y1 = mask.crop((0, height // 2, width, height)).getbbox()
+                self.assertLess(x0 / width, .06)
+                self.assertLess(y0 / height, .05)
+                self.assertGreater(x1 / width, .94)
+                self.assertGreater(y1 / height, .45)
+            self.assertIsNone(text_mask(preview(()), .8).getbbox())
+            pipeline.review(job, part['id'], 0, 1, 'Часть 1', 'approved', text_overlays=())
+            self.assertNotIn('text_overlays', job.candidates()[0])
+            self.assertIsNone(text_mask(preview(), .8).getbbox())
 
     def test_series_banner_uses_saved_scale_in_preview_and_export_with_subtitles(self):
         from PIL import Image
@@ -1033,12 +1505,19 @@ class MediaIntegrationTests(unittest.TestCase):
                     '-f', 'lavfi', '-i', 'sine=frequency=480:sample_rate=48000', '-t', '2',
                     '-c:v', 'libx264', '-c:a', 'aac', source)
             original = hashlib.sha256(source.read_bytes()).digest()
-            transcription = {'words': [{'start': .1, 'end': 1.6, 'text': 'Привет'}], 'units': [],
+            transcription = {'words': [{'start': .1, 'end': 1.6, 'text': '«Привет!»'}], 'units': [],
                              'units_version': UNITS_VERSION}
             stop, report = Event(), Mock()
+            analysis = options()
+            asr = pipeline.transcript_id(settings, source_signature(source), analysis)
+            stale = key([pipeline.RENDER_VERSION, asr, 'yellow', 'words', settings.font, 'cpu', 140])[:12]
+            old_video = settings.exports / 'subtitles' / f'монтаж-subtitles-{stale}.mp4'
+            old_video.parent.mkdir(parents=True)
+            old_video.write_bytes(b'cache from the old word subtitle renderer')
             with patch('streamclip.pipeline.transcribe', return_value=transcription) as transcribe_video:
-                yellow = pipeline.subtitle_video(settings, source, options(), 'yellow', 'words', stop, report)
-                repeated = pipeline.subtitle_video(settings, source, options(), 'yellow', 'words', stop, report)
+                yellow = pipeline.subtitle_video(settings, source, analysis, 'yellow', 'words', stop, report)
+                repeated = pipeline.subtitle_video(settings, source, analysis, 'yellow', 'words', stop, report)
+                self.assertNotEqual(yellow, old_video)
                 self.assertEqual(yellow, repeated)
                 transcribe_video.assert_called_once()
                 job = transcribe_video.call_args.args[0]

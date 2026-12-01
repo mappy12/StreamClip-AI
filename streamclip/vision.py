@@ -202,6 +202,9 @@ def rank_visual(job, options, ollama, digest, stop, notify):
     if options.low_vram:
         mode.append('low-vram')
     directory = job.directory / 'visual-blocks' / key([VISION_VERSION, digest, *mode])
+    if job.is_recap:
+        directory = job.transcript_dir / 'recap-visual-blocks' / key(
+            [VISION_VERSION, digest, *mode, options.minimum, options.maximum, options.score])
     write_json(directory / 'model.json', {'tag': VISION_MODEL, 'digest': digest, 'version': VISION_VERSION})
     blocks = []
     hints = []

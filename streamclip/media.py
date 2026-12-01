@@ -10,10 +10,12 @@ import re
 import shutil
 import subprocess
 import tempfile
+from unicodedata import category
 
 from .banner import DEFAULT_SCALE
 from .settings import AppError, Stopped
 from .storage import check_source
+from .text_overlay import write_overlay
 
 
 LOG = logging.getLogger(__name__)
@@ -24,13 +26,15 @@ SUBTITLE_STYLES = {
     'solid_box': ('&H00FFFFFF', '&H00FFFFFF', '&H00000000', '&H00000000', 3, 5, 0),
 }
 SUBTITLE_MODES = ('words', 'phrases')
+DEFAULT_SUBTITLE_SIZE = 140
+WORD_CUES_VERSION = 2
 
 
 @dataclass(frozen=True)
 class SubtitleAppearance:
     font: str
     style: str = 'outline'
-    size: int = 100
+    size: int = DEFAULT_SUBTITLE_SIZE
     mode: str = 'phrases'
     offset_ms: int = 0
 
@@ -49,9 +53,13 @@ class SubtitleAppearance:
 
     @property
     def cache_options(self):
+        # The original cache format omitted 100%; keep those entries compatible.
         options = [] if self.style == 'outline' and self.size == 100 else [self.style, int(self.size)]
-        if self.mode == 'words':
-            options.append(self.mode)
+        return [*options, *self.timing_cache_options]
+
+    @property
+    def timing_cache_options(self):
+        options = ['words', WORD_CUES_VERSION] if self.mode == 'words' else []
         if self.offset_ms:
             options.extend(('subtitle-offset', int(self.offset_ms)))
         return options
@@ -175,12 +183,15 @@ def word_cues(words, start, end):
             # Whisper occasionally returns several tokens with only one shared time interval.
             step = (right - left) / len(tokens)
             for index_in_word, token in enumerate(tokens):
+                text = ''.join(char for char in token if not category(char).startswith('P'))
+                if not text:
+                    continue
                 first = left - start + step * index_in_word
-                yield first, first + step, [{'text': token}]
+                yield first, first + step, [{'text': text}]
 
 
 def write_ass(path, words, start, end, width, height, font, *, style='outline', mode='phrases', bottom=None,
-              size_percent=100, offset_ms=0):
+              size_percent=DEFAULT_SUBTITLE_SIZE, offset_ms=0):
     vertical = height > width
     size = max(1, round(width * (0.053 if vertical else 0.031) * size_percent / 100))
     if bottom is None:
@@ -263,23 +274,30 @@ def focus_overview_top(height):
     return round(height * .65)
 
 
-def webcam_layout(width, height, box):
+def webcam_layout(width, height, box, *, game_view=None, focus=50):
     left, top, right, bottom = (coordinate / 1000 for coordinate in box)
     camera_height = int(height * .40) // 2 * 2
     game_height = height - camera_height
     camera = (f'crop=iw*{right - left:.3f}:ih*{bottom - top:.3f}:iw*{left:.3f}:ih*{top:.3f},'
               f'scale={width}:{camera_height}:force_original_aspect_ratio=increase:force_divisible_by=2,'
               f'crop={width}:{camera_height},setsar=1')
-    if left <= .035 and right <= .30:
+    fill = (f'drawbox=x=iw*{left:.3f}:y=ih*{top:.3f}:w=iw*{right - left:.3f}:'
+            f'h=ih*{bottom - top:.3f}:color=0x10141c:t=fill')
+    if game_view == 'fit':
+        game = f'{fill},{vertical_layout(width, game_height, "blur", 50)}'
+    elif left <= .035 and right <= .30:
         game = f'crop=iw*{1 - right:.3f}:ih:iw*{right:.3f}:0'
     elif right >= .965 and left >= .70:
         game = f'crop=iw*{left:.3f}:ih:0:0'
     else:
-        game = (f'drawbox=x=iw*{left:.3f}:y=ih*{top:.3f}:w=iw*{right - left:.3f}:'
-                f'h=ih*{bottom - top:.3f}:color=0x10141c:t=fill')
+        game = fill
+    if game_view != 'fit':
+        crop = (f'crop={width}:{game_height}:(iw-ow)*{focus / 100:.2f}:(ih-oh)/2' if game_view == 'crop'
+                else f'crop={width}:{game_height}')
+        game += (f',scale={width}:{game_height}:force_original_aspect_ratio=increase:force_divisible_by=2,'
+                 f'{crop},setsar=1')
     return (f'split=2[camera_src][game_src];[camera_src]{camera}[camera];'
-            f'[game_src]{game},scale={width}:{game_height}:force_original_aspect_ratio=increase:force_divisible_by=2,'
-            f'crop={width}:{game_height},setsar=1[game];[camera][game]vstack')
+            f'[game_src]{game}[game];[camera][game]vstack')
 
 
 def tracked_coordinate(points, axis, origin):
@@ -414,8 +432,10 @@ def read_encode_progress(path, duration):
 
 def render(path, output, *, start, end, video_index, audio_track, dimensions, layout,
            words, subtitles, font, encoder, signature, preview=False, stop=None,
-           subtitle_style='outline', subtitle_mode='phrases', subtitle_size=100, focus=50, webcam_box=None,
-           masks=(), subtitle_offset_ms=0, banner=None, banner_scale=DEFAULT_SCALE, on_render=None, protected_webcam=None):
+           subtitle_style='outline', subtitle_mode='phrases', subtitle_size=DEFAULT_SUBTITLE_SIZE,
+           focus=50, webcam_box=None,
+           masks=(), subtitle_offset_ms=0, banner=None, banner_scale=DEFAULT_SCALE, on_render=None, protected_webcam=None,
+           game_view=None, text_overlays=()):
     output.parent.mkdir(parents=True, exist_ok=True)
     width, height = dimensions
     filters = []
@@ -434,7 +454,7 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
             filters.extend(normalization)
             filters.extend(masking)
         if layout == 'webcam':
-            filters.append(webcam_layout(width, height, webcam_box))
+            filters.append(webcam_layout(width, height, webcam_box, game_view=game_view, focus=focus))
         elif layout in ('blur', 'focus'):
             filters.append(vertical_layout(width, height, layout, focus))
         else:
@@ -480,22 +500,29 @@ def render(path, output, *, start, end, video_index, audio_track, dimensions, la
                 ])
                 video_stream = f'{effect}masked'
                 input_index += 1
+        if grouped_masks or banner is not None or text_overlays:
+            graph.append(f'[{video_stream}]{",".join(filters) or "null"}[framed]')
+            video_stream = 'framed'
         if banner is not None:
             vertical = height > width
             scale = banner_scale / 100
             banner_width = max(2, round(width * (.64 if vertical else .33) * scale))
             banner_height = max(2, round(height * (.12 if vertical else .14) * scale))
             graph.extend([
-                f'[{video_stream}]{",".join(filters) or "null"}[framed]',
                 f'[{input_index}:v]scale={banner_width}:{banner_height}:force_original_aspect_ratio=decrease,format=rgba[badge]',
-                '[framed][badge]overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:repeatlast=1[branded]',
+                f'[{video_stream}][badge]overlay=x=(main_w-overlay_w)/2:y=(main_h-overlay_h)/2:repeatlast=1[branded]',
             ])
             args.extend(['-protocol_whitelist', 'file', '-f', 'image2', '-pattern_type', 'none', '-i', banner])
-            video_stream = '[branded]'
-        elif grouped_masks:
-            graph.append(f'[{video_stream}]{",".join(filters)}[framed]')
-            video_stream = '[framed]'
+            video_stream = 'branded'
+            input_index += 1
+        if text_overlays:
+            overlay = cwd / 'custom-text.png'
+            write_overlay(overlay, width, height, text_overlays)
+            args.extend(['-protocol_whitelist', 'file', '-f', 'image2', '-pattern_type', 'none', '-i', overlay])
+            graph.append(f'[{video_stream}][{input_index}:v]overlay=0:0:repeatlast=1[withtext]')
+            video_stream = 'withtext'
         if graph:
+            video_stream = f'[{video_stream}]'
             (cwd / 'video-filter.txt').write_text(';'.join(graph), encoding='ascii')
             args.extend(['-/filter_complex', 'video-filter.txt'])
         args.extend(['-t', f'{end - start:.3f}', '-map', video_stream, '-map_metadata', '-1', '-map_chapters', '-1',

@@ -7,14 +7,15 @@ from .settings import AppError
 from .storage import check_source, key, read_json, write_json
 
 
+SPEECH_PAUSE_SECONDS = {'speech': 2, 'speech-3': 3, 'speech-4': 4, 'speech-5': 5}
 EDIT_MODES = [('Весь отрезок', 'full'), ('Паузы с учётом звука и движения', 'tight'),
-              ('По паузам в речи (от 2 с)', 'speech')]
+              *((f'По паузам в речи (от {seconds} с)', mode) for mode, seconds in SPEECH_PAUSE_SECONDS.items())]
 VERSION = 2
 SAMPLE_INTERVAL = .2
 
 
 def validate_edit_mode(mode):
-    if mode not in ('full', 'tight', 'speech'):
+    if mode not in ('full', 'tight') and mode not in SPEECH_PAUSE_SECONDS:
         raise AppError('Выберите, как смонтировать клип.')
 
 
@@ -108,9 +109,9 @@ def keep_ranges(start, end, still, quiet, words):
     return ranges_after_pauses(start, end, gaps, context=(.55, .65), min_section=1.25, min_cut=1.2)
 
 
-def keep_speech_ranges(start, end, words):
+def keep_speech_ranges(start, end, words, *, minimum=2):
     gaps = ((left, right) for left, right in gaps_in_speech(words, start, end, padding=0)
-            if round(right - left, 6) >= 2)
+            if round(right - left, 6) >= minimum)
     return ranges_after_pauses(start, end, gaps, context=(.45, .5), min_section=.6, min_cut=.75)
 
 
@@ -134,21 +135,22 @@ def ranges_after_pauses(start, end, gaps, *, context, min_section, min_cut):
 
 def plan_cuts(job, start, end, mode, stop):
     validate_edit_mode(mode)
-    if mode == 'full' or end - start < (2 if mode == 'speech' else 3.7):
+    speech_pause = SPEECH_PAUSE_SECONDS.get(mode)
+    if mode == 'full' or end - start < (speech_pause if speech_pause is not None else 3.7):
         return []
     check_stop(stop)
     check_source(job.meta['source'])
     transcript = job.transcript_dir / 'transcript.json'
     stamp = transcript.stat().st_mtime_ns if transcript.is_file() else None
     identity = [VERSION, start, end, stamp]
-    if mode == 'speech':
+    if speech_pause is not None:
         identity.append(mode)
     cache = job.directory / 'pacing' / f'{key(identity)}.json'
     if cache.is_file():
         return read_json(cache)
     words = read_json(transcript)['words'] if stamp is not None else []
-    if mode == 'speech':
-        kept = keep_speech_ranges(start, end, words)
+    if speech_pause is not None:
+        kept = keep_speech_ranges(start, end, words, minimum=speech_pause)
     else:
         still, quiet = scan_pauses(job, start, end, stop)
         kept = keep_ranges(start, end, still, quiet, words)

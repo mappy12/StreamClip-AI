@@ -130,6 +130,14 @@ class Job:
         return 'series_target' in self.meta
 
     @property
+    def is_recap(self):
+        return 'recap_minutes' in self.meta
+
+    @property
+    def is_quick(self):
+        return self.meta.get('quick_short', False)
+
+    @property
     def source(self):
         return Path(self.meta['source']['path'])
 
@@ -166,13 +174,23 @@ def load_job(settings, identifier):
     return Job(path, read_json(path / 'job.json'))
 
 
-def list_jobs(settings, *, series_only=False):
-    rows = []
+def stored_jobs(settings):
     for path in (settings.work / 'jobs').glob('*/job.json'):
         try:
             job = load_job(settings, path.parent.name)
-            if job.is_series == series_only:
-                rows.append((path.stat().st_mtime, f'{job.source.name} · {job.id[:8]}', job.id))
+            _ = job.source
+            yield path.stat().st_mtime, job
         except (OSError, KeyError, ValueError, AppError):
             LOG.warning('Пропущена повреждённая задача %s', path.parent.name)
+
+
+def list_jobs(settings, *, series_only=False, recap_only=False, recording_type=None):
+    rows = []
+    for modified, job in stored_jobs(settings):
+        if job.is_quick or (job.is_series, job.is_recap) != (series_only, recap_only):
+            continue
+        if recording_type is not None and job.meta['options'].get('recording_type', 'stream') != recording_type:
+            continue
+        target = f' · цель {job.meta["recap_minutes"]} мин' if recap_only else ''
+        rows.append((modified, f'{job.source.name}{target} · {job.id[:8]}', job.id))
     return [(label, identifier) for _, label, identifier in sorted(rows, reverse=True)]

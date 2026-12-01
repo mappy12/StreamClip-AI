@@ -10,9 +10,9 @@ from .storage import check_source, key, read_json, write_json
 
 
 LOG = logging.getLogger(__name__)
-VERSION = 1
+VERSION = 2
 DEFAULT_TARGET = 50
-MAX_SHORT = 180
+MIN_TARGET = 15
 MIN_PART = .5
 MODEL_BATCH = 5
 CONTINUATIONS = {'и', 'а', 'но', 'если', 'потому', 'чтобы', 'что', 'когда', 'хотя', 'либо', 'или'}
@@ -35,11 +35,11 @@ class Boundary:
 
 
 def target_part_count(duration, target):
-    if type(target) is not int or not 15 <= target <= 150:
-        raise AppError('Укажите желаемую длину части от 15 до 150 секунд.')
+    if type(target) is not int or target < MIN_TARGET:
+        raise AppError(f'Укажите желаемую длину части от {MIN_TARGET} секунд.')
     if duration < MIN_PART:
         raise AppError('Видео должно длиться хотя бы полсекунды.')
-    return max(1, math.floor(duration / target + .5), math.ceil(duration / MAX_SHORT))
+    return max(1, math.floor(duration / target + .5))
 
 
 def speech_boundaries(words, duration, centers):
@@ -216,7 +216,7 @@ def build_series(job, transcript, target, ollama, stop, notify):
         for radius, stretch in ((.34, .30), (.64, .55), (1.0, .85)):
             check_stop(stop)
             path = choose_path(marks, candidate_slots(marks, centers, ideal, radius), duration, ideal, preferred,
-                               max(MIN_PART, (1 - stretch) * ideal), min(MAX_SHORT, (1 + stretch) * ideal))
+                               max(MIN_PART, (1 - stretch) * ideal), (1 + stretch) * ideal)
             if path is not None:
                 break
         if path is None:
